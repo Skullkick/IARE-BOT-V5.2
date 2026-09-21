@@ -2,8 +2,8 @@
 
 **Branch:** `refactor/bot-optimizations`  
 **Base Branch:** `main` (clean and untouched)  
-**Total Commits:** 28 commits  
-**Automated Tests:** 82 passed, 0 failed  
+**Total Commits:** 32 commits  
+**Automated Tests:** 157 passed, 0 failed  
 **Date:** September 2026  
 
 ---
@@ -20,8 +20,10 @@ platform win32 -- Python 3.11.4, pytest-9.1.1, pluggy-1.6.0
 rootdir: D:\IARE-BOT-V5.2
 configfile: pytest.ini
 testpaths: tests
-collected 82 items
-============================= 82 passed in 13.97s =============================
+plugins: anyio-4.15.1, asyncio-1.4.0, cov-7.1.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collected 157 items
+============================ 157 passed in 23.78s =============================
 ```
 
 ---
@@ -147,6 +149,21 @@ collected 82 items
   - In [Buttons/buttons.py](file:///d:/IARE-BOT-V5.2/Buttons/buttons.py) and [Buttons/manager_buttons.py](file:///d:/IARE-BOT-V5.2/Buttons/manager_buttons.py), placed `await callback_query.answer()` immediately at the start of callback handlers before triggering network I/O or portal operations, eliminating client-side button spinner timeouts.
   - Eliminated circular imports (`from main import bot`) inside button modules.
 
+### 3.9. VPS Persistence & Daily Active Users (DAU) Engine
+- **Timestamped & Date-Partitioned DAU Tracking:**
+  - In [DATABASE/tdatabase.py](file:///d:/IARE-BOT-V5.2/DATABASE/tdatabase.py), upgraded `users` table with `last_seen TEXT` (IST timestamp) and `date TEXT` (`YYYY-MM-DD` in Asia/Kolkata), including seamless backward-compatible `PRAGMA table_info` auto-migration.
+  - `store_username(username)` records `last_seen` and `date` via SQLite `INSERT ... ON CONFLICT(username) DO UPDATE`.
+  - `fetch_usernames_total_users_db(only_active_24h=True)` and `fetch_number_of_total_users_db(only_active_24h=True)` query users active within the rolling last 24 hours, decoupling daily active statistics from server restarts.
+  - Retains all-time user records permanently so historical metrics are never lost.
+- **Abandoned Lab Staging Cleanup:**
+  - Added `updated_at TEXT` to `lab_upload_info` and implemented `cleanup_stale_lab_uploads(max_age_hours=24)` to purge unfinished lab upload drafts older than 24 hours.
+- **Background Maintenance Janitor:**
+  - Added `start_daily_maintenance_loop(bot, interval_seconds=3600)` in [METHODS/manager_operations.py](file:///d:/IARE-BOT-V5.2/METHODS/manager_operations.py) running hourly in [main.py](file:///d:/IARE-BOT-V5.2/main.py) to purge abandoned lab drafts and safely rotate `bot_errors.log` when exceeding 10 MB.
+  - Excluded `user_sessions.db` from background purging per user design to maximize session persistence.
+- **UI Reporting Enhancements:**
+  - `/tusers` and Manager panel display a comprehensive breakdown: 24h Daily Active Users, Today's Active Users (IST), and All-Time Users.
+  - `/lusers` generates QR code for past 24h active users with graceful empty notice.
+
 ---
 
 ## 4. Automated Testing Suite
@@ -157,17 +174,20 @@ A modular test suite has been built under [`tests/`](file:///d:/IARE-BOT-V5.2/te
 |---|---|---|
 | `test_crypto_helper.py` | 7 | Fernet encryption/decryption, legacy plaintext fallback, token format, tampering, empty string |
 | `test_extract_index.py` | 4 | HTML table index extraction, attendance & marks header parsing, PAT table bounds |
-| `test_integration_flows.py` | 10 | Full database sync flows, fail-closed auth, logout session purges, lab delete lifecycle |
-| `test_lab_operations.py` | 6 | Available labs dropdown parsing, delimiter fallback, week details parsing probe, high-compression 3-button prompt, confirmation callbacks |
-| `test_manager_operations.py` | 6 | Telemetry last name handling, broadcast queue worker lifecycle, FloodWait retry |
+| `test_guide_and_help.py` | 15 | Beginners guide, commands, inline buttons, flow walkthroughs, and error documentation |
+| `test_integration_flows.py` | 13 | Full database sync flows, fail-closed auth, logout session purges, lab delete lifecycle |
+| `test_lab_operations.py` | 12 | Available labs dropdown parsing, delimiter fallback, week details parsing probe, high-compression 3-button prompt, confirmation callbacks |
+| `test_manager_operations.py` | 24 | Telemetry last name handling, broadcast queue worker lifecycle, FloodWait retry, server stats |
+| `test_mcp_server.py` | 23 | MCP server tools, portal simulation, broadcast simulation, JSON-RPC endpoints |
 | `test_operations_calculations.py`| 12 | 10.00 GPA regex, bunk calculator zero conducted, threshold 100 termination, attendance average, biometric unpack |
 | `test_pdf_compressor.py` | 12 | In-memory stream compression, dynamic size-based tiering, progressive retry escalation, <1MB guarantee, grayscale conversion, compression metrics registry, sequential asyncio.Lock concurrency, corrupt input handling |
 | `test_portal_client.py` | 4 | Async HTTP client lifecycle, TTL cache hits/misses, session cookie persistence |
 | `test_sanity.py` | 1 | Smoke test verifying test environment and imports |
-| `test_tdatabase.py` | 9 | SQLite CRUD, lab upload staging lifecycle, credential storage, table initializations |
+| `test_tdatabase.py` | 10 | SQLite CRUD, lab upload staging lifecycle, credential storage, table initializations |
 | `test_user_settings_db.py` | 7 | User preferences, idempotent index value insertion, UI mode storage |
-| `test_wiring_and_signature_defects.py` | 4 | `delete_pdf` signature verification, `add_maintainer` command filter isolation |
-| **Total** | **82** | **All 82 passed without errors** |
+| `test_vps_persistence.py` | 7 | VPS persistence, DAU auto-migration, rolling 24h window, lab staging cleanup, breakdown stats |
+| `test_wiring_and_signature_defects.py` | 6 | `delete_pdf` signature verification, `add_maintainer` command filter isolation |
+| **Total** | **157** | **All 157 passed without errors** |
 
 ---
 

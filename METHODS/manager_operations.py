@@ -1182,3 +1182,38 @@ async def backup_all_credentials_and_settings(bot,message):
 #             await bot.edit_message_text(chat_id,message_before_recieving.id,received_document_text)
 #         except Exception as e:
 #             await bot.send_message(chat_id,f"Error receiving file : {e}")
+
+
+async def start_daily_maintenance_loop(bot, interval_seconds: int = 3600):
+    """Background maintenance janitor loop for continuous 24/7 VPS hosting.
+    
+    Runs periodically (default every 1 hour) to:
+    1. Clean up abandoned lab upload staging rows older than 24 hours.
+    2. Check bot_errors.log and rotate it if it exceeds 10 MB.
+    """
+    logging.info("Starting background daily maintenance loop (interval: %ds)...", interval_seconds)
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            # 1. Purge abandoned lab upload drafts (> 24 hours old)
+            cleaned_labs = await tdatabase.cleanup_stale_lab_uploads(max_age_hours=24)
+            if cleaned_labs > 0:
+                logging.info("Janitor sweep: cleared %d abandoned lab upload draft(s) (>24h).", cleaned_labs)
+
+            # 2. Check and rotate bot_errors.log if > 10MB
+            log_path = "bot_errors.log"
+            if os.path.exists(log_path):
+                try:
+                    if os.path.getsize(log_path) > 10 * 1024 * 1024:
+                        backup_path = f"{log_path}.old"
+                        if os.path.exists(backup_path):
+                            os.remove(backup_path)
+                        os.rename(log_path, backup_path)
+                        logging.info("Janitor sweep: rotated %s (>10MB).", log_path)
+                except Exception as log_err:
+                    logging.warning("Error rotating log file: %s", log_err)
+        except asyncio.CancelledError:
+            logging.info("Daily maintenance loop cancelled.")
+            break
+        except Exception as e:
+            logging.error("Error in daily maintenance loop: %s", e)

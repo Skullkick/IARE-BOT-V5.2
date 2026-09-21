@@ -462,6 +462,12 @@ async def main(bot):
             logging.info("Startup sweep: purged %d stale PDF(s) older than 30 mins.", stale_purged)
         asyncio.create_task(labs_handler.start_pdf_cleanup_loop(interval_seconds=300, max_age_seconds=1800))
 
+        # 5. Startup sweep for abandoned lab uploads (> 24h) and start VPS maintenance loop
+        cleaned_labs = await tdatabase.cleanup_stale_lab_uploads(max_age_hours=24)
+        if cleaned_labs > 0:
+            logging.info("Startup sweep: purged %d abandoned lab upload draft(s) (>24h).", cleaned_labs)
+        asyncio.create_task(manager_operations.start_daily_maintenance_loop(bot, interval_seconds=3600))
+
         print("\n" + "=" * 60)
         print(">>> IARE BOT is now ONLINE and ready to receive messages! <<<")
         print("=" * 60 + "\n")

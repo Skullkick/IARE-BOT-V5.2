@@ -24,6 +24,8 @@ Notes
 
 import sqlite3, json
 import os
+from datetime import datetime, timedelta
+from pytz import timezone
 from METHODS.crypto_helper import encrypt_password, decrypt_password
 DATABASE_FILE = "user_sessions.db"
 
@@ -76,17 +78,25 @@ async def create_total_users_table():
     """
     Create the ``users`` table in ``total_users.db`` if missing.
 
-    Tracks unique usernames that have interacted with the bot. Useful for
-    aggregate stats and announcements.
+    Tracks unique usernames that have interacted with the bot. Auto-migrates
+    existing tables to include ``last_seen`` and ``date`` for rolling DAU queries.
     """
     with sqlite3.connect(TOTAL_USERS_DATABASE_FILE) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY,
-                username TEXT UNIQUE
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE,
+                last_seen TEXT,
+                date TEXT
             )
         """)
+        cursor.execute("PRAGMA table_info(users)")
+        cols = [row[1] for row in cursor.fetchall()]
+        if "last_seen" not in cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN last_seen TEXT")
+        if "date" not in cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN date TEXT")
         conn.commit()
 
 
@@ -156,9 +166,14 @@ async def create_lab_upload_table():
                 subject TEXT,
                 week_index INTEGER,
                 pdf_status TEXT,
-                get_title BOOLEAN DEFAULT 0
+                get_title BOOLEAN DEFAULT 0,
+                updated_at TEXT
             )
         """)
+        cursor.execute("PRAGMA table_info(lab_upload_info)")
+        cols = [row[1] for row in cursor.fetchall()]
+        if "updated_at" not in cols:
+            cursor.execute("ALTER TABLE lab_upload_info ADD COLUMN updated_at TEXT")
         conn.commit()
 
 async def create_tables_credentials():
@@ -195,28 +210,82 @@ async def create_banned_users_table():
         """)
         conn.commit()
 
-async def fetch_usernames_total_users_db():
-    """Return all usernames seen by the bot from ``total_users.db``.
+async def fetch_usernames_total_users_db(only_active_24h: bool = True):
+    """Return usernames from ``total_users.db``.
 
+    :param only_active_24h: If True (default), only return users active in the
+                            rolling past 24 hours. If False, returns all-time users.
     :return: List of usernames (strings). Empty list if none found.
     """
     with sqlite3.connect(TOTAL_USERS_DATABASE_FILE) as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT username FROM users")
-        usernames = [row[0] for row in cursor.fetchall()]
+        cursor.execute("PRAGMA table_info(users)")
+        cols = [row[1] for row in cursor.fetchall()]
+
+        if only_active_24h and "last_seen" in cols:
+            cutoff = (datetime.now(timezone("Asia/Kolkata")) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute("SELECT username FROM users WHERE last_seen >= ? ORDER BY last_seen DESC", (cutoff,))
+            usernames = [row[0] for row in cursor.fetchall()]
+            # Fallback for legacy databases without timestamps populated
+            if not usernames:
+                cursor.execute("SELECT COUNT(*) FROM users WHERE last_seen IS NOT NULL")
+                if cursor.fetchone()[0] == 0:
+                    cursor.execute("SELECT username FROM users")
+                    usernames = [row[0] for row in cursor.fetchall()]
+        else:
+            cursor.execute("SELECT username FROM users")
+            usernames = [row[0] for row in cursor.fetchall()]
     return usernames
 
 
-async def fetch_number_of_total_users_db():
+async def fetch_number_of_total_users_db(only_active_24h: bool = True):
     """Return the count of distinct usernames stored in ``total_users.db``.
 
+    :param only_active_24h: If True (default), returns count of users active in
+                            the rolling past 24 hours. If False, returns all-time count.
     :return: Total number of users as an integer.
     """
     with sqlite3.connect(TOTAL_USERS_DATABASE_FILE) as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM users")
-        total_count = cursor.fetchone()[0]
+        cursor.execute("PRAGMA table_info(users)")
+        cols = [row[1] for row in cursor.fetchall()]
+
+        if only_active_24h and "last_seen" in cols:
+            cutoff = (datetime.now(timezone("Asia/Kolkata")) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute("SELECT COUNT(*) FROM users WHERE last_seen >= ?", (cutoff,))
+            total_count = cursor.fetchone()[0]
+            # Fallback for legacy databases without timestamps populated
+            if total_count == 0:
+                cursor.execute("SELECT COUNT(*) FROM users WHERE last_seen IS NOT NULL")
+                if cursor.fetchone()[0] == 0:
+                    cursor.execute("SELECT COUNT(*) FROM users")
+                    total_count = cursor.fetchone()[0]
+        else:
+            cursor.execute("SELECT COUNT(*) FROM users")
+            total_count = cursor.fetchone()[0]
     return total_count
+
+
+async def fetch_daily_active_users_today():
+    """Return count of users active on the current calendar day in IST."""
+    today_ist = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d")
+    with sqlite3.connect(TOTAL_USERS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(users)")
+        cols = [row[1] for row in cursor.fetchall()]
+        if "date" in cols:
+            cursor.execute("SELECT COUNT(*) FROM users WHERE date = ?", (today_ist,))
+            return cursor.fetchone()[0]
+        return 0
+
+
+async def clear_total_users_db():
+    """Clear all rows from the ``users`` table in ``total_users.db``."""
+    with sqlite3.connect(TOTAL_USERS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM users")
+        conn.commit()
+
 
 async def fetch_row_count_total_users():
     """Alias for fetch_number_of_total_users_db."""
@@ -303,15 +372,30 @@ async def clear_sessions_table():
 
 async def store_username(username):
     """
-    Store a username in the total_users table.
+    Store or update a username in the total_users table with the current IST timestamp.
 
     Parameters:
-        username (str): The username to store.
+        username (str): The username to store/update.
     """
+    if not username:
+        return
+    now_ist = datetime.now(timezone("Asia/Kolkata"))
+    timestamp_str = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+    date_str = now_ist.strftime("%Y-%m-%d")
+
     with sqlite3.connect(TOTAL_USERS_DATABASE_FILE) as conn:
         cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO users (username) VALUES (?)",
-                       (username,))
+        cursor.execute("PRAGMA table_info(users)")
+        cols = [row[1] for row in cursor.fetchall()]
+        if "last_seen" in cols and "date" in cols:
+            cursor.execute("""
+                INSERT INTO users (username, last_seen, date) VALUES (?, ?, ?)
+                ON CONFLICT(username) DO UPDATE SET 
+                    last_seen = excluded.last_seen,
+                    date = excluded.date
+            """, (username, timestamp_str, date_str))
+        else:
+            cursor.execute("INSERT OR IGNORE INTO users (username) VALUES (?)", (username,))
         conn.commit()
 
 
@@ -333,27 +417,44 @@ async def store_lab_info(chat_id, title=None, subject_code=None, week_index=None
     if week_index is None:
         week_index = kwargs.get('weeks')
 
+    now_ist = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
+
     with sqlite3.connect(LAB_UPLOAD_DATABASE_FILE) as conn:
         cursor = conn.cursor()
         cursor.execute('SELECT * FROM lab_upload_info WHERE chat_id = ?', (chat_id,))
         existing_data = cursor.fetchone()
         if existing_data:
             if subject_code is not None:
-                cursor.execute('UPDATE lab_upload_info SET subject = ? WHERE chat_id = ?', (subject_code, chat_id))
+                cursor.execute('UPDATE lab_upload_info SET subject = ?, updated_at = ? WHERE chat_id = ?', (subject_code, now_ist, chat_id))
             if week_index is not None:
-                cursor.execute('UPDATE lab_upload_info SET week_index = ? WHERE chat_id = ?', (week_index, chat_id))
+                cursor.execute('UPDATE lab_upload_info SET week_index = ?, updated_at = ? WHERE chat_id = ?', (week_index, now_ist, chat_id))
             if get_title is True:
                 if title is not None:
-                    cursor.execute('UPDATE lab_upload_info SET title = ? WHERE chat_id = ?', (title, chat_id))
+                    cursor.execute('UPDATE lab_upload_info SET title = ?, updated_at = ? WHERE chat_id = ?', (title, now_ist, chat_id))
         else:
             if get_title is True:
-                cursor.execute('INSERT INTO lab_upload_info (chat_id, title, subject, week_index) VALUES (?, ?, ?, ?)',
-                        (chat_id, title, subject_code, week_index))
+                cursor.execute('INSERT INTO lab_upload_info (chat_id, title, subject, week_index, updated_at) VALUES (?, ?, ?, ?, ?)',
+                        (chat_id, title, subject_code, week_index, now_ist))
             else:
-                cursor.execute('INSERT INTO lab_upload_info (chat_id, subject, week_index) VALUES (?, ?, ?)',
-                        (chat_id, subject_code, week_index))
+                cursor.execute('INSERT INTO lab_upload_info (chat_id, subject, week_index, updated_at) VALUES (?, ?, ?, ?)',
+                        (chat_id, subject_code, week_index, now_ist))
 
         conn.commit()
+
+
+async def cleanup_stale_lab_uploads(max_age_hours: int = 24) -> int:
+    """Purge abandoned lab upload staging rows older than max_age_hours."""
+    cutoff = (datetime.now(timezone("Asia/Kolkata")) - timedelta(hours=max_age_hours)).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(LAB_UPLOAD_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(lab_upload_info)")
+        cols = [r[1] for r in cursor.fetchall()]
+        if "updated_at" in cols:
+            cursor.execute("DELETE FROM lab_upload_info WHERE updated_at IS NOT NULL AND updated_at < ?", (cutoff,))
+            deleted = cursor.rowcount
+            conn.commit()
+            return max(0, deleted)
+        return 0
 
 async def store_subject_code(chat_id,subject_code):
     """Persist the selected subject code for a given chat.

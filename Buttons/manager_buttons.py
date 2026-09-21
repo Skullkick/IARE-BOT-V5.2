@@ -328,13 +328,16 @@ async def manager_callback_function(bot,callback_query):
     elif callback_query.data == "manager_total_users":
         _message = callback_query.message
         chat_id = _message.chat.id
-        total_count = await tdatabase.fetch_number_of_total_users_db()
+        total_count_24h = await tdatabase.fetch_number_of_total_users_db(only_active_24h=True)
+        total_count_all = await tdatabase.fetch_number_of_total_users_db(only_active_24h=False)
         total_user_in_pgdatabase = await pgdatabase.total_users_pg_database(bot,chat_id)
         TOTAL_USERS_TEXT = f"""
 ```
-TOTAL USERS  : {total_user_in_pgdatabase}
+TOTAL USERS (REGISTERED)     : {total_user_in_pgdatabase}
 
-TOTAL USERS (PAST 24 HR'S)  : {total_count}
+TOTAL USERS (PAST 24 HR'S)   : {total_count_24h}
+
+TOTAL USERS (ALL-TIME LOCAL) : {total_count_all}
 ```
 """
         TOTAL_USERS_BUTTON = InlineKeyboardMarkup(
@@ -380,6 +383,7 @@ TOTAL USERS (PAST 24 HR'S)  : {total_count}
                 [InlineKeyboardButton("User Settings",callback_data=f"manager_select_sqlite3-user_settings")],
                 [InlineKeyboardButton("Index values",callback_data=f"manager_select_sqlite3-index_values")],
                 [InlineKeyboardButton("Subjects and Weeks",callback_data="manager_select_sqlite3-subject_weeks")],
+                [InlineKeyboardButton("Total Users (DAU)",callback_data="manager_select_sqlite3-total_users")],
                 [InlineKeyboardButton("Bot Manager",callback_data="manager_select_sqlite3-bot_manager")],
                 [InlineKeyboardButton("Back",callback_data="manager_database")]
             ]
@@ -432,6 +436,8 @@ TOTAL USERS (PAST 24 HR'S)  : {total_count}
             await managers_handler.clear_bot_managers_data()
         elif table_name == "subject_weeks":
             await tdatabase.delete_labs_subjects_weeks_all_users()
+        elif table_name == "total_users":
+            await tdatabase.clear_total_users_db()
         SQLITE3_FINAL_RESET_DATABASE_TEXT = f"""{table_name} has been reset."""
         SQLITE3_FINAL_RESET_DATABASE_BUTTON = InlineKeyboardMarkup(
             inline_keyboard=[

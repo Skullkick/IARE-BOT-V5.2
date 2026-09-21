@@ -1671,7 +1671,7 @@ async def show_replied_reports(bot,message):
         await bot.send_message(chat_id, text=report_message)
 
 async def list_users(bot,chat_id):
-    """Generate a QR code containing all active usernames and send it."""
+    """Generate a QR code containing all active usernames (past 24h) and send it."""
     admin_chat_ids = await managers_handler.fetch_admin_chat_ids() # Fetch all admin chat ids
     maintainer_chat_ids = await managers_handler.fetch_maintainer_chat_ids()# Fetch all maintainer chat ids
     if chat_id not in admin_chat_ids and chat_id not in maintainer_chat_ids:
@@ -1680,12 +1680,19 @@ async def list_users(bot,chat_id):
     if chat_id in maintainer_chat_ids and access_data[0] != 1:
         await bot.send_message(chat_id,"Access denied. You don't have permission to use this command.")
         return
-    usernames = await tdatabase.fetch_usernames_total_users_db()   
+    usernames = await tdatabase.fetch_usernames_total_users_db(only_active_24h=True)
+    if not usernames:
+        await bot.send_message(chat_id, "No active users recorded in the past 24 hours.")
+        return
     users_list = ";".join(usernames)
     qr_code = pyqrcode.create(users_list)
     qr_image_path = "list_users_qr.png"
     qr_code.png(qr_image_path, scale=5)
-    await bot.send_photo(chat_id, photo=open(qr_image_path, 'rb'))
+    await bot.send_photo(
+        chat_id, 
+        photo=open(qr_image_path, 'rb'),
+        caption=f"📋 **Daily Active Users**: {len(usernames)} user(s) in the past 24 hours."
+    )
     os.remove(qr_image_path)
 
 
@@ -1719,7 +1726,7 @@ async def get_logs(bot, chat_id):
         await bot.send_message(chat_id, "No log file found.")
 
 async def total_users(bot,message):
-    """Display the total number of users recorded in the local database."""
+    """Display user activity statistics (past 24h, today, and all-time)."""
     chat_id = message.chat.id
     admin_chat_ids = await managers_handler.fetch_admin_chat_ids() # Fetch all admin chat ids
     maintainer_chat_ids = await managers_handler.fetch_maintainer_chat_ids()# Fetch all maintainer chat ids
@@ -1729,8 +1736,17 @@ async def total_users(bot,message):
     if chat_id in maintainer_chat_ids and access_data[0] != 1:
         await bot.send_message(chat_id,"Access denied. You don't have permission to use this command.")
         return
-    total_count = await tdatabase.fetch_number_of_total_users_db()
-    await bot.send_message(message.chat.id,f"Total users: {total_count}")
+    total_count_24h = await tdatabase.fetch_number_of_total_users_db(only_active_24h=True)
+    total_count_today = await tdatabase.fetch_daily_active_users_today()
+    total_count_all = await tdatabase.fetch_number_of_total_users_db(only_active_24h=False)
+
+    msg_text = (
+        "📊 **User Activity Statistics**:\n\n"
+        f"• **Active Users (Past 24 Hours)**: {total_count_24h}\n"
+        f"• **Active Users Today (IST)**: {total_count_today}\n"
+        f"• **All-Time Recorded Users**: {total_count_all}"
+    )
+    await bot.send_message(message.chat.id, msg_text)
 
 async def clean_pending_reports(bot,message):
     """Clear all pending reports from both Postgres and local storage."""
