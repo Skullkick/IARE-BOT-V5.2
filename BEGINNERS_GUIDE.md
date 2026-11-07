@@ -1,4 +1,4 @@
-# IARE UNOFFICIAL Bot — Student User Guide
+# IARE UNOFFICIAL BOT — Student User Guide
 
 This guide outlines the features and commands available to students using the IARE Unofficial Telegram Bot. It provides step-by-step instructions for checking attendance, planning classes, viewing biometric logs, managing lab records, and tracking academic progress directly via Telegram.
 
