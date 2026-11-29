@@ -1387,12 +1387,12 @@ async def process_due_scheduled_announcements(bot) -> int:
             notify_id = item.get("created_by")
             if notify_id:
                 try:
-                    await bot.send_message(
+                    sent_msg = await operations.format_for_user_ui(
                         int(notify_id),
-                        f"✅ **Scheduled Announcement Sent** (`{sid}`)\n"
-                        f"• **Target:** `{item['target']}`\n"
-                        f"• **Summary:** {summary}",
+                        "SCHEDULED ANNOUNCEMENT SENT",
+                        f"ID: {sid}\nTarget: {item['target']}\nSummary: {summary}",
                     )
+                    await bot.send_message(int(notify_id), sent_msg)
                 except Exception:
                     pass
             processed += 1
@@ -1432,21 +1432,22 @@ async def schedule_announcement_command(bot, message):
     raw_body = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else ""
     parts = [p.strip() for p in raw_body.split("|", 2)]
     if len(parts) != 3 or not all(parts):
-        await bot.send_message(
+        usage_msg = await operations.format_for_user_ui(
             chat_id,
-            "**Usage:**\n"
-            "`/schedule_announce <YYYY-MM-DD HH:MM or HH:MM> | <target> | <message>`\n\n"
-            "**Targets:** `all`, `admins`, `pattern:23951a,23955a`, `chat:<id>`\n"
-            "**Example:**\n"
-            "`/schedule_announce 2026-11-30 09:00 | pattern:23951a | Lab submission closes at 5 PM`",
+            "SCHEDULE ANNOUNCEMENT",
+            "Usage:\n/schedule_announce <YYYY-MM-DD HH:MM or HH:MM> | <target> | <message>\n\n"
+            "Targets: all, admins, pattern:23951a,23955a, chat:<id>\n"
+            "Example:\n/schedule_announce 2026-11-30 09:00 | pattern:23951a | Lab submission closes at 5 PM",
         )
+        await bot.send_message(chat_id, usage_msg)
         return
 
     try:
         scheduled_at = tdatabase.parse_schedule_time_ist(parts[0])
         target, rec_cid, pattern = _parse_target_spec(parts[1])
     except ValueError as err:
-        await bot.send_message(chat_id, f"❌ {err}")
+        err_msg = await operations.format_for_user_ui(chat_id, "SCHEDULE ERROR", str(err))
+        await bot.send_message(chat_id, err_msg)
         return
 
     sid = f"ann_{uuid.uuid4().hex[:8]}"
@@ -1464,15 +1465,14 @@ async def schedule_announcement_command(bot, message):
     if item:
         await _sync_schedule_to_pg(item)
 
-    await bot.send_message(
+    confirm_msg = await operations.format_for_user_ui(
         chat_id,
-        f"⏰ **Announcement Scheduled**\n"
-        f"• **ID:** `{sid}`\n"
-        f"• **Send At (IST):** `{scheduled_at}`\n"
-        f"• **Target:** `{parts[1]}`\n"
-        f"• **Edit:** `/edit_scheduled {sid} | time=... | target=... | text=...`\n"
-        f"• **Cancel:** `/cancel_scheduled {sid}`",
+        "ANNOUNCEMENT SCHEDULED",
+        f"ID: {sid}\nSend At (IST): {scheduled_at}\nTarget: {parts[1]}\n\n"
+        f"Edit: /edit_scheduled {sid} | time=... | target=... | text=...\n"
+        f"Cancel: /cancel_scheduled {sid}",
     )
+    await bot.send_message(chat_id, confirm_msg)
 
 
 async def list_scheduled_announcements_command(bot, message):
@@ -1488,10 +1488,13 @@ async def list_scheduled_announcements_command(bot, message):
 
     items = await tdatabase.fetch_scheduled_announcements(status=status_filter, limit=20)
     if not items:
-        await bot.send_message(chat_id, f"No `{status_filter}` scheduled announcements found.")
+        empty_msg = await operations.format_for_user_ui(
+            chat_id, "SCHEDULED ANNOUNCEMENTS", f"No '{status_filter}' scheduled announcements found."
+        )
+        await bot.send_message(chat_id, empty_msg)
         return
 
-    lines = [f"📅 **Scheduled Announcements ({status_filter})**", ""]
+    lines = []
     for item in items:
         target_desc = item["target"]
         if item["username_pattern"]:
@@ -1500,10 +1503,13 @@ async def list_scheduled_announcements_command(bot, message):
             target_desc = f"chat:{item['recipient_chat_id']}"
         preview = item["announcement_text"].replace("\n", " ")[:60]
         lines.append(
-            f"• `{item['schedule_id']}` | `{item['scheduled_at']}` IST | `{target_desc}` | **{item['status']}**\n"
-            f"  _{preview}_"
+            f"• {item['schedule_id']} | {item['scheduled_at']} IST | {target_desc} | {item['status']}\n"
+            f"  {preview}"
         )
-    await bot.send_message(chat_id, "\n".join(lines))
+    list_msg = await operations.format_for_user_ui(
+        chat_id, f"SCHEDULED ANNOUNCEMENTS ({status_filter.upper()})", "\n".join(lines)
+    )
+    await bot.send_message(chat_id, list_msg)
 
 
 async def edit_scheduled_announcement_command(bot, message):
@@ -1515,21 +1521,26 @@ async def edit_scheduled_announcement_command(bot, message):
     raw_body = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else ""
     parts = [p.strip() for p in raw_body.split("|") if p.strip()]
     if len(parts) < 2:
-        await bot.send_message(
+        usage_msg = await operations.format_for_user_ui(
             chat_id,
-            "**Usage:**\n"
-            "`/edit_scheduled <schedule_id> | time=2026-11-30 10:30 | target=all | text=Updated text`\n"
-            "Provide at least one of `time=`, `target=`, or `text=`.",
+            "EDIT SCHEDULED ANNOUNCEMENT",
+            "Usage:\n/edit_scheduled <schedule_id> | time=2026-11-30 10:30 | target=all | text=Updated text\n"
+            "Provide at least one of time=, target=, or text=.",
         )
+        await bot.send_message(chat_id, usage_msg)
         return
 
     sid = parts[0]
     existing = await tdatabase.fetch_scheduled_announcement(sid)
     if not existing:
-        await bot.send_message(chat_id, f"❌ Scheduled announcement `{sid}` not found.")
+        err_msg = await operations.format_for_user_ui(chat_id, "EDIT ERROR", f"Scheduled announcement '{sid}' not found.")
+        await bot.send_message(chat_id, err_msg)
         return
     if existing["status"] != "pending":
-        await bot.send_message(chat_id, f"❌ Cannot edit `{sid}` because its status is `{existing['status']}`.")
+        err_msg = await operations.format_for_user_ui(
+            chat_id, "EDIT ERROR", f"Cannot edit '{sid}' because its status is '{existing['status']}'."
+        )
+        await bot.send_message(chat_id, err_msg)
         return
 
     kwargs = {}
@@ -1553,11 +1564,13 @@ async def edit_scheduled_announcement_command(bot, message):
             else:
                 raise ValueError(f"Unknown field '{key}'. Use time=, target=, or text=.")
     except ValueError as err:
-        await bot.send_message(chat_id, f"❌ {err}")
+        err_msg = await operations.format_for_user_ui(chat_id, "EDIT ERROR", str(err))
+        await bot.send_message(chat_id, err_msg)
         return
 
     if not kwargs:
-        await bot.send_message(chat_id, "❌ No changes specified.")
+        err_msg = await operations.format_for_user_ui(chat_id, "EDIT ERROR", "No changes specified.")
+        await bot.send_message(chat_id, err_msg)
         return
 
     await tdatabase.update_scheduled_announcement(sid, **kwargs)
@@ -1565,13 +1578,12 @@ async def edit_scheduled_announcement_command(bot, message):
     if updated:
         await _sync_schedule_to_pg(updated)
 
-    await bot.send_message(
+    ok_msg = await operations.format_for_user_ui(
         chat_id,
-        f"✏️ **Updated Scheduled Announcement** (`{sid}`)\n"
-        f"• **Send At (IST):** `{updated['scheduled_at']}`\n"
-        f"• **Target:** `{updated['target']}`\n"
-        f"• **Text:** {updated['announcement_text'][:120]}",
+        "SCHEDULED ANNOUNCEMENT UPDATED",
+        f"ID: {sid}\nSend At (IST): {updated['scheduled_at']}\nTarget: {updated['target']}\nText: {updated['announcement_text'][:120]}",
     )
+    await bot.send_message(chat_id, ok_msg)
 
 
 async def cancel_scheduled_announcement_command(bot, message):
@@ -1582,23 +1594,27 @@ async def cancel_scheduled_announcement_command(bot, message):
 
     tokens = message.text.split()
     if len(tokens) < 2:
-        await bot.send_message(chat_id, "**Usage:** `/cancel_scheduled <schedule_id>`")
+        usage_msg = await operations.format_for_user_ui(chat_id, "CANCEL SCHEDULED", "Usage: /cancel_scheduled <schedule_id>")
+        await bot.send_message(chat_id, usage_msg)
         return
 
     sid = tokens[1].strip()
     existing = await tdatabase.fetch_scheduled_announcement(sid)
     if not existing:
-        await bot.send_message(chat_id, f"❌ Scheduled announcement `{sid}` not found.")
+        err_msg = await operations.format_for_user_ui(chat_id, "CANCEL ERROR", f"Scheduled announcement '{sid}' not found.")
+        await bot.send_message(chat_id, err_msg)
         return
     if existing["status"] != "pending":
-        await bot.send_message(chat_id, f"❌ `{sid}` is already `{existing['status']}`.")
+        err_msg = await operations.format_for_user_ui(chat_id, "CANCEL ERROR", f"'{sid}' is already '{existing['status']}'.")
+        await bot.send_message(chat_id, err_msg)
         return
 
     await tdatabase.update_scheduled_announcement(sid, status="cancelled")
     updated = await tdatabase.fetch_scheduled_announcement(sid)
     if updated:
         await _sync_schedule_to_pg(updated)
-    await bot.send_message(chat_id, f"🚫 Cancelled scheduled announcement `{sid}`.")
+    ok_msg = await operations.format_for_user_ui(chat_id, "SCHEDULED ANNOUNCEMENT CANCELLED", f"Cancelled '{sid}'.")
+    await bot.send_message(chat_id, ok_msg)
 
 
 async def set_update_announcement_command(bot, message):
@@ -1609,11 +1625,13 @@ async def set_update_announcement_command(bot, message):
 
     raw_text = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else ""
     if not raw_text:
-        await bot.send_message(
+        usage_msg = await operations.format_for_user_ui(
             chat_id,
-            "**Usage:** `/update_announce <message>`\n"
-            "Sets an active post-update notice shown **once** to each user the next time they use the bot (no mass push).",
+            "POST-UPDATE ANNOUNCEMENT",
+            "Usage: /update_announce <message>\n"
+            "Sets an active post-update notice shown ONCE to each user the next time they use the bot (no mass push).",
         )
+        await bot.send_message(chat_id, usage_msg)
         return
 
     uid = f"upd_{uuid.uuid4().hex[:8]}"
@@ -1623,12 +1641,13 @@ async def set_update_announcement_command(bot, message):
     except Exception:
         pass
     await operations.refresh_active_update_cache()
-    await bot.send_message(
+    ok_msg = await operations.format_for_user_ui(
         chat_id,
-        f"🆕 **Post-Update Announcement Activated** (`{uid}`)\n\n"
-        f"Users will receive this once after their next bot action.\n"
-        f"Use `/update_announce_status` to check reach or `/update_announce_clear` to stop it.",
+        "POST-UPDATE ANNOUNCEMENT ACTIVE",
+        f"ID: {uid}\nUsers will receive this once after their next bot action.\n"
+        f"Check reach: /update_announce_status\nClear: /update_announce_clear",
     )
+    await bot.send_message(chat_id, ok_msg)
 
 
 async def update_announcement_status_command(bot, message):
@@ -1639,17 +1658,18 @@ async def update_announcement_status_command(bot, message):
 
     active = await tdatabase.fetch_active_update_announcement()
     if not active:
-        await bot.send_message(chat_id, "No active post-update announcement.")
+        empty_msg = await operations.format_for_user_ui(chat_id, "POST-UPDATE STATUS", "No active post-update announcement.")
+        await bot.send_message(chat_id, empty_msg)
         return
 
     seen_count = await tdatabase.count_update_announcement_seen(active["update_id"])
-    await bot.send_message(
+    status_msg = await operations.format_for_user_ui(
         chat_id,
-        f"📢 **Active Post-Update Announcement** (`{active['update_id']}`)\n"
-        f"• **Created (IST):** `{active['created_at']}`\n"
-        f"• **Delivered on-use to:** {seen_count} user(s)\n\n"
-        f"**Message:**\n{active['announcement_text']}",
+        "POST-UPDATE STATUS",
+        f"ID: {active['update_id']}\nCreated (IST): {active['created_at']}\n"
+        f"Delivered on-use to: {seen_count} user(s)\n\nMessage:\n{active['announcement_text']}",
     )
+    await bot.send_message(chat_id, status_msg)
 
 
 async def clear_update_announcement_command(bot, message):
@@ -1664,4 +1684,5 @@ async def clear_update_announcement_command(bot, message):
     except Exception:
         pass
     await operations.refresh_active_update_cache()
-    await bot.send_message(chat_id, "✅ Cleared the active post-update announcement.")
+    ok_msg = await operations.format_for_user_ui(chat_id, "POST-UPDATE CLEARED", "Cleared the active post-update announcement.")
+    await bot.send_message(chat_id, ok_msg)

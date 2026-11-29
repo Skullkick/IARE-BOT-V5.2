@@ -117,3 +117,51 @@ async def test_post_update_announcement_delivered_once_per_user_respecting_ui(mo
     admin_msg.text = "/update_announce_clear"
     await manager_operations.clear_update_announcement_command(mock_bot, admin_msg)
     assert await operations.maybe_send_update_announcement(mock_bot, 3003) is False
+
+
+async def test_report_and_reply_respect_ui_preferences(mock_bot, monkeypatch):
+    """Verify operations.report and operations.reply_to_user format messages per recipient UI preference."""
+    await tdatabase.create_all_tdatabase_tables()
+    await user_settings.create_user_settings_tables()
+    await managers_handler.create_required_bot_manager_tables()
+
+    # Student 6001 -> Updated UI (0); Admin 7001 -> Traditional UI (1); Admin 7002 -> Updated UI (0)
+    await user_settings.set_user_default_settings(6001)
+    await user_settings.set_user_default_settings(7001)
+    await user_settings.set_traditional_ui_true(7001)
+    await user_settings.set_user_default_settings(7002)
+    await tdatabase.store_user_session(6001, '{"username": "22951A0501", "cookies": {}}', "22951A0501")
+
+    monkeypatch.setattr(managers_handler, "fetch_admin_chat_ids", AsyncMock(return_value=[7001, 7002]))
+    monkeypatch.setattr(managers_handler, "fetch_maintainer_chat_ids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(managers_handler, "fetch_name", AsyncMock(return_value="AdminTest"))
+    monkeypatch.setattr(pgdatabase, "store_reports", AsyncMock(return_value=True))
+
+    msg = MagicMock()
+    msg.chat.id = 6001
+    msg.from_user.id = 6001
+    msg.text = "/report Check my UI format"
+
+    await operations.report(mock_bot, msg)
+    sent_map = {}
+    for call in mock_bot.send_message.call_args_list:
+        cid = call.kwargs.get("chat_id") if "chat_id" in call.kwargs else call.args[0]
+        txt = call.kwargs.get("text") if "text" in call.kwargs else call.args[1]
+        sent_map[cid] = txt
+
+    assert sent_map[7001].startswith("**NEW USER REPORT**")
+    assert sent_map[7002].startswith("```NEW USER REPORT")
+    assert sent_map[6001].startswith("```REPORT SUBMITTED")
+
+    # Now reply from Traditional UI Admin 7001 -> Student 6001 should receive Updated UI codeblock
+    mock_bot.send_message.reset_mock()
+    reply_msg = MagicMock()
+    reply_msg.chat.id = 7001
+    reply_msg.text = "/reply Fixed your issue!"
+    reply_msg.reply_to_message = MagicMock()
+    reply_msg.reply_to_message.text = sent_map[7001]
+
+    await operations.reply_to_user(mock_bot, reply_msg)
+    reply_map = {call.kwargs["chat_id"]: call.kwargs["text"] for call in mock_bot.send_message.call_args_list}
+    assert reply_map[6001].startswith("```REPORT REPLY")
+    assert reply_map[7001].startswith("**REPLY SENT**")

@@ -680,7 +680,7 @@ async def test_telegram_markdown_parse_fallback_across_tools(monkeypatch):
     )
     assert reply_res["success"] is True
     assert len(payloads) == 2
-    assert payloads[0]["parse_mode"] == "Markdown"
+    assert payloads[0]["parse_mode"] == "HTML"
     assert "parse_mode" not in payloads[1]
 
     # 2. draft_announcement succeeds via plain-text retry and reports accurate counts
@@ -831,6 +831,47 @@ async def test_mcp_scheduled_and_update_announcement_tools(monkeypatch):
     cleared = await iare_mcp_server.set_update_announcement(active=False)
     assert cleared["success"] is True
     assert cleared["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_send_reply_respects_user_and_manager_ui_preferences(monkeypatch):
+    """Verify MCP send_reply formats student reply and manager notices according to each recipient's UI setting."""
+    await tdatabase.create_all_tdatabase_tables()
+    await user_settings.create_user_settings_tables()
+
+    # Student 4001 -> Updated UI (0); Manager 5001 -> Traditional UI (1); Manager 5002 -> Updated UI (0)
+    await user_settings.set_user_default_settings(4001)
+    await user_settings.set_user_default_settings(5001)
+    await user_settings.set_traditional_ui_true(5001)
+    await user_settings.set_user_default_settings(5002)
+
+    report_id = "rep_ui_test"
+    await tdatabase.store_reports(report_id, "22951A0501", "Help", 4001, None, None, 0)
+    monkeypatch.setenv("BOT_TOKEN", "mock_bot_token_abc")
+    monkeypatch.setattr(managers_handler, "fetch_admin_chat_ids", AsyncMock(return_value=[5001, 5002]))
+    monkeypatch.setattr(managers_handler, "fetch_maintainer_chat_ids", AsyncMock(return_value=[]))
+
+    sent = {}
+
+    async def mock_post(self, url, json=None, **kwargs):
+        sent[json["chat_id"]] = json
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+
+    res = await iare_mcp_server.send_reply(report_id, "Portal is back online.")
+    assert res["success"] is True
+
+    # Student 4001 (Updated UI) gets <pre><code ...>
+    assert '<pre><code class="language-REPORT_RESOLUTION">' in sent[4001]["text"]
+    assert sent[4001]["parse_mode"] == "HTML"
+
+    # Manager 5001 (Traditional UI) gets bold <b>AUTO RESOLVED REPORT</b>
+    assert "<b>AUTO RESOLVED REPORT</b>" in sent[5001]["text"]
+    # Manager 5002 (Updated UI) gets <pre><code ...>
+    assert '<pre><code class="language-AUTO_RESOLVED_REPORT">' in sent[5002]["text"]
 
 
 @pytest.mark.asyncio

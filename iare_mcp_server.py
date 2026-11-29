@@ -75,16 +75,25 @@ async def _send_telegram_message(
     return resp
 
 
-def _format_announcement_html(text: str, is_traditional: bool, is_preview: bool = False) -> str:
-    """Format announcement text as Telegram HTML matching Updated UI or Traditional UI."""
-    escaped = html.escape(text)
+async def _is_traditional_ui(chat_id: int) -> bool:
+    """Return True if the user/manager prefers Traditional UI (1), else False (Updated UI)."""
+    try:
+        ui_mode = await user_settings.fetch_ui_bool(int(chat_id))
+        return bool(ui_mode and ui_mode[0] == 1)
+    except Exception:
+        return False
+
+
+def _format_ui_html(title: str, body: str, is_traditional: bool, prefix_html: str = "") -> str:
+    """Format any MCP Telegram message as HTML matching Updated UI or Traditional UI."""
+    escaped_title = html.escape(title)
+    escaped_body = html.escape(body)
     if is_traditional:
-        body = f"<b>ANNOUNCEMENT</b>\n\n{escaped}"
+        block = f"<b>{escaped_title}</b>\n\n{escaped_body}"
     else:
-        body = f'<pre><code class="language-ANNOUNCEMENT">{escaped}</code></pre>'
-    if is_preview:
-        return f"📢 <b>[ANNOUNCEMENT PREVIEW - NOT SENT TO USERS]</b>\n\n{body}"
-    return body
+        lang = title.replace(" ", "_")
+        block = f'<pre><code class="language-{html.escape(lang)}">{escaped_body}</code></pre>'
+    return f"{prefix_html}{block}" if prefix_html else block
 
 
 @mcp.tool()
@@ -177,13 +186,19 @@ async def send_reply(report_id: str, resolution_text: str, notify_managers: bool
             "reason": f"Report '{report_id}' has already been resolved."
         }
 
-    # 3. Format clean, formal, non-conversational message
+    # 3. Format clean, formal, non-conversational message in student's UI mode
     clean_resolution = resolution_text.strip()
-    formatted_message = (
-        f"📋 **Report Resolution (ID: {report_id})**\n\n"
+    is_student_traditional = await _is_traditional_ui(user_chat_id)
+    student_body = (
+        f"Report ID: {report_id}\n\n"
         f"{clean_resolution}\n\n"
-        f"────────────────────\n"
-        f"*(Note: Your ticket is logged with bot developers if further help is needed.)*"
+        f"(Note: Your ticket is logged with bot developers if further help is needed.)"
+    )
+    formatted_message = _format_ui_html(
+        "REPORT RESOLUTION",
+        student_body,
+        is_traditional=is_student_traditional,
+        prefix_html="📋 " if is_student_traditional else "",
     )
 
     now_ist = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
@@ -218,6 +233,7 @@ async def send_reply(report_id: str, resolution_text: str, notify_managers: bool
                 user_chat_id,
                 formatted_message,
                 headers=headers,
+                parse_mode="HTML",
             )
             if resp.status_code != 200:
                 logger.error(f"Telegram API error when sending to {user_chat_id}: {resp.text}")
@@ -241,25 +257,33 @@ async def send_reply(report_id: str, resolution_text: str, notify_managers: bool
         except Exception as pg_err:
             logger.warning(f"Postgres update skipped or failed: {pg_err}")
 
-        # 5. Notify maintainers and admins (unless disabled for single-user test runs)
+        # 5. Notify maintainers and admins in each recipient's UI preference
         if notify_managers:
             try:
                 admin_ids = await managers_handler.fetch_admin_chat_ids() or []
                 maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
                 all_managers = list(set(admin_ids + maintainer_ids))
-                admin_notice = (
-                    f"🤖 **Report {report_id} Auto-Resolved by AI**\n\n"
-                    f"**User:** @{username} (`{user_chat_id}`)\n"
-                    f"**Resolution:**\n{clean_resolution}"
+                admin_body = (
+                    f"Report ID: {report_id}\n"
+                    f"User: @{username} ({user_chat_id})\n\n"
+                    f"Resolution:\n{clean_resolution}"
                 )
                 for m_id in all_managers:
                     try:
+                        m_traditional = await _is_traditional_ui(m_id)
+                        admin_notice = _format_ui_html(
+                            "AUTO RESOLVED REPORT",
+                            admin_body,
+                            is_traditional=m_traditional,
+                            prefix_html="🤖 " if m_traditional else "",
+                        )
                         await _send_telegram_message(
                             client,
                             telegram_url,
                             m_id,
                             admin_notice,
                             headers=headers,
+                            parse_mode="HTML",
                         )
                     except Exception:
                         pass
@@ -461,13 +485,13 @@ async def draft_announcement(
             async with httpx.AsyncClient(timeout=10.0) as client:
                 for target_id in recipients:
                     try:
-                        ui_mode = None
-                        try:
-                            ui_mode = await user_settings.fetch_ui_bool(target_id)
-                        except Exception:
-                            pass
-                        is_traditional = bool(ui_mode and ui_mode[0] == 1)
-                        preview_html = _format_announcement_html(text, is_traditional=is_traditional, is_preview=True)
+                        is_traditional = await _is_traditional_ui(target_id)
+                        preview_html = _format_ui_html(
+                            "ANNOUNCEMENT",
+                            text,
+                            is_traditional=is_traditional,
+                            prefix_html="📢 <b>[ANNOUNCEMENT PREVIEW - NOT SENT TO USERS]</b>\n\n",
+                        )
                         resp = await _send_telegram_message(
                             client,
                             telegram_url,
@@ -604,13 +628,8 @@ async def broadcast_announcement(
                     break
 
                 try:
-                    ui_mode = None
-                    try:
-                        ui_mode = await user_settings.fetch_ui_bool(cid)
-                    except Exception:
-                        pass
-                    is_traditional = bool(ui_mode and ui_mode[0] == 1)
-                    send_text = _format_announcement_html(text, is_traditional=is_traditional, is_preview=False)
+                    is_traditional = await _is_traditional_ui(cid)
+                    send_text = _format_ui_html("ANNOUNCEMENT", text, is_traditional=is_traditional)
 
                     resp = await _send_telegram_message(
                         client,
@@ -655,18 +674,24 @@ async def broadcast_announcement(
             admin_ids = await managers_handler.fetch_admin_chat_ids() or []
             maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
             all_managers = list(set(admin_ids + maintainer_ids))
-            summary_notice = (
-                f"📢 **Broadcast Completed by AI**\n\n"
-                f"● **Target:** `{effective_target}`\n"
-                f"● **Total:** {total_users}\n"
-                f"● **Successful:** {successful}\n"
-                f"● **Failed:** {failed}\n"
-                f"● **Duration:** {duration}s\n"
-                f"● **Reason:** {reason or 'Not Specified'}"
+            summary_body = (
+                f"Target: {effective_target}\n"
+                f"Total: {total_users}\n"
+                f"Successful: {successful}\n"
+                f"Failed: {failed}\n"
+                f"Duration: {duration}s\n"
+                f"Reason: {reason or 'Not Specified'}"
             )
             for m_id in all_managers:
                 try:
-                    await _send_telegram_message(client, telegram_url, m_id, summary_notice)
+                    m_traditional = await _is_traditional_ui(m_id)
+                    summary_notice = _format_ui_html(
+                        "BROADCAST COMPLETED",
+                        summary_body,
+                        is_traditional=m_traditional,
+                        prefix_html="📢 " if m_traditional else "",
+                    )
+                    await _send_telegram_message(client, telegram_url, m_id, summary_notice, parse_mode="HTML")
                 except Exception:
                     pass
 

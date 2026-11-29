@@ -51,6 +51,18 @@ NO USER FOUND
 
 
 
+async def format_for_user_ui(chat_id: int, title: str, body: str) -> str:
+    """Format a message block in Updated UI (codeblock) or Traditional UI (bold heading)."""
+    ui_mode = None
+    try:
+        ui_mode = await user_settings.fetch_ui_bool(chat_id)
+    except Exception:
+        pass
+    if ui_mode and ui_mode[0] == 1:
+        return f"**{title}**\n\n{body}"
+    return f"```{title}\n{body}\n```"
+
+
 async def safe_delete_message(message) -> bool:
     """Attempt to delete a Telegram message without failing on 403 MESSAGE_DELETE_FORBIDDEN."""
     if not message:
@@ -1552,7 +1564,7 @@ It seems that attendance records are not updating correctly after submitting.
 
     await tdatabase.store_reports(user_unique_id,username,user_report,chat_id,None,None,0,submitted_date=formatted_date)
     await pgdatabase.store_reports(user_unique_id,username,user_report,chat_id,None,None,False,submitted_date=formatted_date)
-    forwarded_message = f"New User Report from @{username} (ID: {user_unique_id})\nDate (IST): {formatted_date}\n\n{user_report}"
+    forwarded_body = f"From: @{username} (ID: {user_unique_id})\nDate (IST): {formatted_date}\n\n{user_report}"
     all_admin_chat_ids = await managers_handler.fetch_admin_chat_ids() or []
     all_maintainer_chat_ids = await managers_handler.fetch_maintainer_chat_ids() or []
     recipient_ids = list(dict.fromkeys(all_admin_chat_ids + all_maintainer_chat_ids))
@@ -1560,16 +1572,32 @@ It seems that attendance records are not updating correctly after submitting.
         sent_count = 0
         for manager_chat_id in recipient_ids:
             try:
-                await bot.send_message(manager_chat_id, text=forwarded_message)
+                mgr_text = await format_for_user_ui(manager_chat_id, "NEW USER REPORT", forwarded_body)
+                await bot.send_message(manager_chat_id, text=mgr_text)
                 sent_count += 1
             except Exception as exc:
                 logging.warning("Could not forward report %s to manager %s: %s", user_unique_id, manager_chat_id, exc)
         if sent_count > 0:
-            await bot.send_message(chat_id, "Thank you for your report! Your message has been forwarded to the developer.")
+            confirm_text = await format_for_user_ui(
+                chat_id,
+                "REPORT SUBMITTED",
+                f"Report ID: {user_unique_id}\nThank you for your report! Your message has been forwarded to the developer.",
+            )
+            await bot.send_message(chat_id, confirm_text)
         else:
-            await bot.send_message(chat_id, "Although an error occurred while forwarding, your request has been successfully stored in the database.")
+            stored_text = await format_for_user_ui(
+                chat_id,
+                "REPORT STORED",
+                f"Report ID: {user_unique_id}\nAlthough an error occurred while forwarding, your request has been successfully stored in the database.",
+            )
+            await bot.send_message(chat_id, stored_text)
     else:
-        await bot.send_message(chat_id,"Although an error occurred while sending, your request has been successfully stored in the database.")
+        stored_text = await format_for_user_ui(
+            chat_id,
+            "REPORT STORED",
+            f"Report ID: {user_unique_id}\nAlthough an error occurred while sending, your request has been successfully stored in the database.",
+        )
+        await bot.send_message(chat_id, stored_text)
 async def reply_to_user(bot,message):
     """Reply to a stored user report by quoting the report message.
 
@@ -1611,23 +1639,24 @@ async def reply_to_user(bot,message):
     user_chat_id = pending_reports[3]
 
     developer_reply = message.text.split("/reply", 1)[1].strip()
+    reply_body = f"Report ID: {report_id}\n\n{developer_reply}\n\nThis is a reply from the bot developer."
+    reply_message = await format_for_user_ui(user_chat_id, "REPORT REPLY", reply_body)
 
-    reply_message = f"{developer_reply}\n\nThis is a reply from the bot developer."
-
+    developer_chat_id = message.chat.id
     try:
 
         await bot.send_message(chat_id=user_chat_id, text=reply_message)
 
-        developer_chat_id = message.chat.id
-        await bot.send_message(chat_id=developer_chat_id, text="Message sent successfully.")
+        sent_confirm = await format_for_user_ui(developer_chat_id, "REPLY SENT", f"Message sent successfully for Report ID: {report_id}.")
+        await bot.send_message(chat_id=developer_chat_id, text=sent_confirm)
 
         indian_time = await get_indian_time()
         formatted_date = indian_time.strftime("%Y-%m-%d %H:%M:%S")
 
-        await tdatabase.store_reports(report_id,None,None,None,reply_message,maintainer_name,1,replied_date=formatted_date)
-        await pgdatabase.store_reports(report_id,None,None,None,reply_message,maintainer_name,True,replied_date=formatted_date)
+        await tdatabase.store_reports(report_id,None,None,None,developer_reply,maintainer_name,1,replied_date=formatted_date)
+        await pgdatabase.store_reports(report_id,None,None,None,developer_reply,maintainer_name,True,replied_date=formatted_date)
     except Exception as e:
-        error_message = f"An error occurred while sending the message to the user: {e}"
+        error_message = await format_for_user_ui(developer_chat_id, "REPLY ERROR", f"An error occurred while sending the message to the user: {e}")
         await bot.send_message(chat_id=developer_chat_id, text=error_message)
 
 async def show_reports(bot,message):
@@ -1645,7 +1674,8 @@ async def show_reports(bot,message):
         await bot.send_message(chat_id,"Access denied. You don't have permission to use this command.")
         return
     if len(reports) == 0:
-        await bot.send_message(chat_id,text="There are no pending reports.")
+        empty_msg = await format_for_user_ui(chat_id, "PENDING REPORTS", "There are no pending reports.")
+        await bot.send_message(chat_id, text=empty_msg)
         return
     for report in reports:
         unique_id = report[0]
@@ -1654,7 +1684,8 @@ async def show_reports(bot,message):
         report_chat_id = report[3]
         submitted_date = report[4] if len(report) > 4 and report[4] else None
         date_header = f"\nSubmitted (IST): {submitted_date}" if submitted_date else ""
-        report_message = f"User report from @{user_id} (ID: {unique_id}):{date_header}\n\n{message_text}"
+        report_body = f"From: @{user_id} (ID: {unique_id}){date_header}\n\n{message_text}"
+        report_message = await format_for_user_ui(chat_id, "PENDING REPORT", report_body)
         await bot.send_message(chat_id, text=report_message)
 
 async def show_replied_reports(bot,message):
@@ -1672,7 +1703,8 @@ async def show_replied_reports(bot,message):
         await bot.send_message(chat_id,"Access denied. You don't have permission to use this command.")
         return
     if len(reports) == 0:
-        await bot.send_message(chat_id,text="There are no Replied reports.")
+        empty_msg = await format_for_user_ui(chat_id, "REPLIED REPORTS", "There are no replied reports.")
+        await bot.send_message(chat_id, text=empty_msg)
         return
     for report in reports:
         unique_id = report[0]
@@ -1692,7 +1724,8 @@ async def show_replied_reports(bot,message):
         if replied_date:
             dates_info += f"\nReplied (IST): {replied_date}"
 
-        report_message = f"User report from @{user_id} (ID: {unique_id}):{dates_info}\n\n{message_text}\n\nReplied By : {replied_maintainer}\n\nReplied Message : {clean_replied_msg}"
+        report_body = f"From: @{user_id} (ID: {unique_id}){dates_info}\n\n{message_text}\n\nReplied By: {replied_maintainer}\nReplied Message: {clean_replied_msg}"
+        report_message = await format_for_user_ui(chat_id, "REPLIED REPORT", report_body)
         await bot.send_message(chat_id, text=report_message)
 
 async def list_users(bot,chat_id):
