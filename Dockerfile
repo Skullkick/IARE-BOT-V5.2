@@ -27,7 +27,7 @@ COPY . .
 EXPOSE 3000 8000
 
 # Docker native container healthcheck
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD python -c "import urllib.request, os; port = os.environ.get('PORT', '3000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health')" || exit 1
 
 # Start the Telegram bot

@@ -20,7 +20,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-async def fetch_available_labs(bot,message):
+async def fetch_available_labs(bot,message,_retry:bool=True):
     """Return available labs for the logged-in user as a dict of name→code.
 
     Scrapes the lab record page, extracts the select options excluding the
@@ -42,7 +42,7 @@ async def fetch_available_labs(bot,message):
                 await bot.send_message(chat_id,text=operations.login_message_updated_ui)
             elif ui_mode[0] == 1:
                 await bot.send_message(chat_id,text=operations.login_message_traditional_ui)
-            return
+            return None
     session_data = await tdatabase.load_user_session(chat_id)
 
     # Access the Lab record page and retrieve the content
@@ -50,15 +50,15 @@ async def fetch_available_labs(bot,message):
     html_content = await async_fetch_page(lab_record_url, session_data.get('cookies') if session_data else None)
     if html_content is None:
         await bot.send_message(chat_id, "Error retrieving the available lab data.")
-        return
+        return None
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in html_content:
-        if chat_id_in_local_database:
+        if chat_id_in_local_database and _retry:
             await operations.silent_logout_user_if_logged_out(bot,chat_id)
-            return await fetch_available_labs(bot,message)
+            return await fetch_available_labs(bot,message,_retry=False)
         else:
             await operations.logout_user_if_logged_out(bot,chat_id)
-        return
+        return None
     try:           
 # Step 2: Parse HTML with BeautifulSoup
         soup = BeautifulSoup(html_content, "html.parser")
@@ -89,7 +89,8 @@ async def fetch_available_labs(bot,message):
         return lab_details
     
     except Exception as e:
-        return f"An error occurred: {str(e)}"
+        logger.error("Error in fetch_available_labs for chat_id %s: %s", chat_id, e)
+        return None
     
 async def get_week_details(experiment_names,submitted_lab_records,all_weeks_numbers_bool:bool,submitted_weeks_bool:bool,not_submitted_weeks_bool:bool,can_delete_weeks_bool:bool):
     """Compute week lists from experiments HTML and submitted record data.
@@ -97,6 +98,8 @@ async def get_week_details(experiment_names,submitted_lab_records,all_weeks_numb
     Returns one of: all week numbers, submitted weeks, not-submitted weeks
     (excluding exempted), or deletable weeks based on boolean flags.
     """
+    if not experiment_names or not submitted_lab_records:
+        return []
 
     soup = BeautifulSoup(experiment_names, 'html.parser')
     rows = soup.find_all('tr')[1:]
@@ -149,6 +152,8 @@ async def fetch_submitted_lab_records(bot,chat_id,user_details,sub_code):
 
     Returns a tuple: (records_by_week: dict[str, list], weeks_with_delete: list[int]).
     """
+    if not isinstance(user_details, dict):
+        return None
     url = 'https://samvidha.iare.ac.in/pages/student/lab_records/ajax/day2day.php'
     headers = {
         'accept': 'application/json, text/javascript, */*; q=0.01',
@@ -205,7 +210,7 @@ async def fetch_submitted_lab_records(bot,chat_id,user_details,sub_code):
     data_by_week = {}
 
     # Process the data to group by week_no
-    for record in json_data['data']:
+    for record in (json_data.get('data') or []):
         week_no = record['week_no']
         if week_no not in data_by_week:
             data_by_week[week_no] = []
@@ -218,6 +223,8 @@ async def fetch_submitted_lab_records(bot,chat_id,user_details,sub_code):
 
 async def get_view_pdf_url(sub_code,user_details,week_no):
     """Build and return the public S3 URL for a stored lab PDF for a week."""
+    if not isinstance(user_details, dict):
+        return None
     roll_no = user_details['roll_no'].upper()
     current_sem = user_details['current_sem'].upper()
     url = f'https://iare-data.s3.ap-south-1.amazonaws.com/uploads/STUDENTS/{roll_no}/LAB/SEM{current_sem}/{sub_code}/{roll_no}_week{week_no}.pdf'
@@ -228,6 +235,8 @@ async def delete_lab_record(bot,chat_id,sub_code, user_details, week_number):
 
     Issues the day2day_lab_delete action and returns the JSON response.
     """
+    if not isinstance(user_details, dict):
+        return {"status": "error", "msg": "Could not retrieve user lab details. Please /login and try again."}
     url = 'https://samvidha.iare.ac.in/pages/student/lab_records/ajax/day2day'
     headers = {
         'accept': '*/*',
@@ -278,10 +287,11 @@ async def get_subject_name(subject_code,lab_details):
 
     lab_details should be a mapping of {subject_name: subject_code}.
     """
-    subject_name = (subject_name for subject_name, value in lab_details.items() if value == subject_code)
-    return list(subject_name)[0]
+    if not isinstance(lab_details, dict):
+        return str(subject_code)
+    return next((subject_name for subject_name, value in lab_details.items() if value == subject_code), str(subject_code))
 
-async def user_lab_data(bot,chat_id):
+async def user_lab_data(bot,chat_id,_retry:bool=True):
     """Extract and return user upload metadata from the lab record page.
 
     Returns a dict with keys: ay, roll_no, current_sem, lab_batch_no, dept_id, sec.
@@ -301,21 +311,21 @@ async def user_lab_data(bot,chat_id):
                 await bot.send_message(chat_id,text=operations.login_message_updated_ui)
             elif ui_mode[0] == 1:
                 await bot.send_message(chat_id,text=operations.login_message_traditional_ui)
-            return
+            return None
     session_data = await tdatabase.load_user_session(chat_id)
     url = 'https://samvidha.iare.ac.in/home?action=labrecord_std'
     html_content = await async_fetch_page(url, session_data.get('cookies') if session_data else None)
     if html_content is None:
-        return
+        return None
     soup = BeautifulSoup(html_content, 'html.parser')
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in html_content:
-        if chat_id_in_local_database:
+        if chat_id_in_local_database and _retry:
             await operations.silent_logout_user_if_logged_out(bot,chat_id)
-            await user_lab_data(bot,chat_id)
+            return await user_lab_data(bot,chat_id,_retry=False)
         else:
             await operations.logout_user_if_logged_out(bot,chat_id)
-        return 
+        return None
     try:
         academic_year = soup.find('input', id='ay')['value'].strip()
     except TypeError:
@@ -358,6 +368,8 @@ async def user_lab_data(bot,chat_id):
 
 async def fetch_experiment_names_html(bot,chat_id,user_details, sub_code)->str:
     """Return HTML snippet listing experiment names for a given subject code."""
+    if not isinstance(user_details, dict):
+        return None
     url = 'https://samvidha.iare.ac.in/pages/student/lab_records/ajax/day2day.php'
     headers = {
         'accept': '*/*',
@@ -393,7 +405,10 @@ async def fetch_experiment_names_html(bot,chat_id,user_details, sub_code)->str:
                 await bot.send_message(chat_id,text=operations.login_message_updated_ui)
             elif ui_mode[0] == 1:
                 await bot.send_message(chat_id,text=operations.login_message_traditional_ui)
-            return
+            return None
+    session_data = await tdatabase.load_user_session(chat_id)
+    if not session_data:
+        return None
     client = get_http_client()
     response = await client.post(url, headers=headers, data=data, cookies=session_data.get('cookies') if session_data else None)
     return response.text
@@ -435,6 +450,8 @@ async def upload_pdf(bot,message,sub_code,user_details,upload_details):
 
     Returns the server JSON response.
     """
+    if not isinstance(user_details, dict):
+        return {"status": "error", "msg": "Could not retrieve student lab details from Samvidha. Please /login and try again."}
     url = 'https://samvidha.iare.ac.in/pages/student/lab_records/ajax/day2day'
     headers = {
         'accept': '*/*',
@@ -482,8 +499,10 @@ async def upload_pdf(bot,message,sub_code,user_details,upload_details):
                 await bot.send_message(chat_id,text=operations.login_message_updated_ui)
             elif ui_mode[0] == 1:
                 await bot.send_message(chat_id,text=operations.login_message_traditional_ui)
-            return
+            return {"status": "error", "msg": "User session unavailable. Please /login and try again."}
     session_data = await tdatabase.load_user_session(chat_id)
+    if not session_data:
+        return {"status": "error", "msg": "User session unavailable. Please /login and try again."}
     client = get_http_client()
     response = await client.post(url, headers=headers, data=data, files=files, cookies=session_data.get('cookies') if session_data else None)
     return response.json()
@@ -573,6 +592,18 @@ async def upload_lab_record(bot,message,title,subject_code,week_no,bypass_confir
         message_of_pdf_operation = message_sent_when_started
     extracted_user_details = await user_lab_data(bot,chat_id)
     labs_data = await fetch_available_labs(bot,message)
+    if not isinstance(extracted_user_details, dict) or not isinstance(labs_data, dict):
+        await labs_handler.remove_pdf_file(bot, chat_id)
+        await tdatabase.delete_indexes_and_title_info(chat_id)
+        await tdatabase.delete_pdf_status_info(chat_id)
+        pdf_compressor.clear_compression_metrics(chat_id)
+        await bot.edit_message_text(
+            chat_id,
+            message_of_pdf_operation.id,
+            "Unable to retrieve your lab profile from Samvidha right now. Please try /login again and re-upload your PDF.",
+        )
+        await buttons.start_user_buttons(bot, message)
+        return
     selected_subject_name = await get_subject_name(subject_code,labs_data)
     # Folder name containg pdfs
     pdf_folder = "pdfs"
@@ -612,6 +643,8 @@ PDF SIZE : {pdf_size}MB
         try:
             upload_details = await get_upload_details(week_no, title, file_name=renamed_pdf_name, file_path=updated_pdf_file_path)
             lab_record_upload_json = await upload_pdf(bot, message, subject_code, extracted_user_details, upload_details=upload_details)
+            if not isinstance(lab_record_upload_json, dict):
+                lab_record_upload_json = {"status": "error", "msg": "Invalid or empty response from Samvidha."}
         except Exception as e:
             logger.error("Exception during upload_pdf for chat_id %s: %s", chat_id, e)
             lab_record_upload_json = {"status": "error", "msg": f"Upload failed: {e}"}

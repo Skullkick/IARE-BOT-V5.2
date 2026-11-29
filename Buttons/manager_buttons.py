@@ -1401,10 +1401,10 @@ STATUS INDEX            : {bio_status_index}
         maintainer_chat_id = parts[-1]
         maintainer_name = "-".join(parts[1:-1]) if len(parts) > 2 else parts[1]
         await manager_operations.add_maintainer(bot,_message,maintainer_chat_id,maintainer_name)
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
     elif "manager_cancel_add_maintainer" in callback_query.data:
-       await callback_query.message.delete()
-       await bot.send_message(callback_query.message.chat.id,"Cancelled Adding Maintainer")
+        await operations.safe_delete_message(callback_query.message)
+        await bot.send_message(callback_query.message.chat.id,"Cancelled Adding Maintainer")
     elif "manager_admins" in callback_query.data:
         _message = callback_query.message
         chat_id = _message.chat.id
@@ -1464,7 +1464,7 @@ STATUS INDEX            : {bio_status_index}
         if await managers_handler.remove_cgpa_tracker_details(int(admin_chat_id)): # remove if there is any cgpa tracker from local database
             await pgdatabase.remove_cgpa_tracker_details(int(admin_chat_id)) # remove tracker if the tracker is found and removed from the local database
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
         await bot.send_message(admin_chat_id,"Your resignation as an administrator has been processed. We value your efforts and wish you the best.")
     elif "manager_remove_admin_responsibilities" in callback_query.data :
         user_chat_id = callback_query.message.chat.id

@@ -21,8 +21,14 @@ from cryptography.fernet import Fernet, InvalidToken
 
 logger = logging.getLogger(__name__)
 
+def _derive_fallback_fernet() -> Fernet:
+    """Derive deterministic fallback Fernet cipher from available bot secrets."""
+    seed = os.environ.get("API_HASH", "") + os.environ.get("BOT_TOKEN", "iare_bot_default_secret_seed")
+    derived_key = base64.urlsafe_b64encode(hashlib.sha256(seed.encode()).digest())
+    return Fernet(derived_key)
+
 def _get_fernet_instance() -> Fernet:
-    """Initialize and return a Fernet cipher instance."""
+    """Initialize and return the primary Fernet cipher instance."""
     raw_key = os.environ.get("ENCRYPTION_KEY")
     if raw_key:
         try:
@@ -30,14 +36,12 @@ def _get_fernet_instance() -> Fernet:
         except Exception as e:
             logger.error("Invalid ENCRYPTION_KEY provided: %s. Using fallback key.", e)
 
-    # Derive deterministic fallback key from available bot secrets if ENCRYPTION_KEY is unset
-    seed = os.environ.get("API_HASH", "") + os.environ.get("BOT_TOKEN", "iare_bot_default_secret_seed")
-    derived_key = base64.urlsafe_b64encode(hashlib.sha256(seed.encode()).digest())
     logger.warning("ENCRYPTION_KEY not set. Using derived fallback encryption key. "
                    "Set ENCRYPTION_KEY in environment variables for maximum security.")
-    return Fernet(derived_key)
+    return _derive_fallback_fernet()
 
 _fernet = _get_fernet_instance()
+_fallback_fernet = _derive_fallback_fernet() if os.environ.get("ENCRYPTION_KEY") else None
 
 def encrypt_password(plain_password: str) -> str:
     """Encrypt a plaintext password into an authenticated Fernet token string.
@@ -85,6 +89,12 @@ def decrypt_password(cipher_or_plain: str) -> str:
         decrypted_bytes = _fernet.decrypt(cipher_or_plain.encode("utf-8"))
         return decrypted_bytes.decode("utf-8")
     except (InvalidToken, Exception) as e:
+        if _fallback_fernet is not None:
+            try:
+                decrypted_bytes = _fallback_fernet.decrypt(cipher_or_plain.encode("utf-8"))
+                return decrypted_bytes.decode("utf-8")
+            except (InvalidToken, Exception):
+                pass
         logger.warning("Fernet decryption failed (possible legacy plaintext or key change): %s", e)
         return cipher_or_plain
 

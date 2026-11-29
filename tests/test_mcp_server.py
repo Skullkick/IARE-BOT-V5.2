@@ -564,6 +564,12 @@ def test_mcp_auth_middleware_disabled_when_no_password():
     r = client.post("/messages?session_id=s1", json={"test": 1})
     assert r.status_code != 401
 
+    # Healthcheck routes still return 200 OK even when MCP_PASSWORD is not set
+    for health_path in ("/", "/health", "/healthz", "/ping"):
+        r_health = client.get(health_path)
+        assert r_health.status_code == 200
+        assert r_health.json()["status"] == "healthy"
+
 
 def test_dynamic_port_resolution(monkeypatch):
     """Verify that port resolution prioritizes MCP_PORT, falls back to PORT, and defaults to 8000."""

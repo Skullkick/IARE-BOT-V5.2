@@ -652,28 +652,28 @@ async def callback_function(bot,callback_query):
             # proceed with regular attendance
             await operations.attendance(bot, message)
             await callback_query.answer()
-            await callback_query.message.delete() # delete the older buttons message
+            await operations.safe_delete_message(callback_query.message) # delete the older buttons message
             
     elif callback_query.data == "attendance_in_pat_button":
         _message = callback_query.message
         await operations.attendance(bot,_message)  
         await callback_query.answer()  
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "pat_attendance":
         _message = callback_query.message
         await operations.pat_attendance(bot,_message)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "bunk":
         _message = callback_query.message
         await operations.bunk(bot,_message)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "biometric":
         _message = callback_query.message
         await operations.biometric(bot,_message)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "logout":
         _message = callback_query.message
         await operations.logout(bot,_message)
@@ -729,7 +729,7 @@ async def callback_function(bot,callback_query):
     elif callback_query.data == "lab_upload":
         _message = callback_query.message
         chat_id = _message.chat.id
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
         
         # Best-effort: poll briefly for the received PDF to be available
         timeout,count = 10,0
@@ -746,20 +746,22 @@ async def callback_function(bot,callback_query):
         # Checks it the title is present or not.
         current_title = await tdatabase.fetch_title_lab_info(chat_id)
         title_mode = await user_settings.fetch_extract_title_bool(chat_id) # Whether the title retrieval is automatic or not.
-        if title_mode[0] == 0:
-            if current_title[0] is None:
+        if title_mode and title_mode[0] == 0:
+            if not current_title or current_title[0] is None:
                 await bot.send_message(chat_id,NO_TITLE_MESSAGE)
                 await start_user_buttons(bot,_message)
                 return
-        # Fetch the subjects from the sqlite3 database
+        # Fetch the subjects from the portal
         lab_details = await lab_operations.fetch_available_labs(bot,_message)
-        # Deserialize the lab_details data
-        # lab_details = json.loads(lab_details[0])
+        if not isinstance(lab_details, dict) or not lab_details:
+            await bot.send_message(chat_id, "Unable to fetch available lab subjects right now. Please try /login again.")
+            await start_user_buttons(bot, _message)
+            return
         LAB_SUBJECT_TEXT = "Select the subject that you want to upload"
         # Generate InlineKeyboardButtons for lab subjects selection
         LAB_SUBJECT_BUTTONS = [
             [InlineKeyboardButton(subject_name, callback_data=f"subject_{subject_code}")]
-            for subject_name, subject_code in lab_details
+            for subject_name, subject_code in lab_details.items()
         ]
         LAB_SUBJECT_BUTTONS.append([InlineKeyboardButton("Back", callback_data="user_back")])
 
@@ -798,7 +800,7 @@ async def callback_function(bot,callback_query):
         selected_week = callback_query.data.split("Week-")[1]
         # Store the chosen week so upload handler knows target experiment
         await tdatabase.store_week_index(chat_id,selected_week)
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
         # if await tdatabase.fetch_title_lab_info(chat_id):
         #     await labs_driver.upload_lab_pdf(bot,_message)
         await lab_operations.upload_lab_record(bot,_message)
@@ -819,7 +821,7 @@ async def callback_function(bot,callback_query):
         except Exception as e:
             await bot.send_message(chat_id,f"Error saving credentils : {e}")
     elif callback_query.data == "no_save":
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
 
     elif callback_query.data in ("help_menu", "help_login", "help_attendance", "help_labs", "help_settings", "help_tricks", "help_admin"):
         chat_id = callback_query.message.chat.id
@@ -858,7 +860,7 @@ async def callback_function(bot,callback_query):
             text = get_guide_text(topic, traditional_ui=is_traditional)
             await callback_query.edit_message_text(text, reply_markup=GUIDE_BACK_KEYBOARD)
     elif callback_query.data == "help_close":
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
 
     elif callback_query.data == "user_back":
         chat_id = callback_query.message.chat.id
@@ -1285,34 +1287,34 @@ BIOMETRIC
         _message = callback_query.message
         await operations.get_certificates(bot,_message,True,False,False,False,False,False)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "get_aadhar_pic":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,True,False,False,False,False)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "get_dob_certificate":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,False,True,False,False,False)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "get_income_certificate":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,False,False,True,False,False)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
 
     elif callback_query.data == "get_ssc_memo":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,False,False,False,True,False)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
 
     elif callback_query.data == "get_inter_memo":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,False,False,False,False,True)
         await callback_query.answer()
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
 
     elif callback_query.data == "payment_details":
         _message = callback_query.message
@@ -1429,13 +1431,21 @@ Selecting the CIE Option may temporarily slow down other operations due to loadi
         message_ = callback_query.message
         chat_id = message_.chat.id
         ui_mode = await user_settings.fetch_ui_bool(chat_id) or (0,)
+        lab_details = await lab_operations.fetch_available_labs(bot,message_)
+        if not isinstance(lab_details, dict) or not lab_details:
+            err_text = (
+                "**Unable to load lab subjects**\n\nPlease make sure you are logged in (`/login`) and try again."
+                if ui_mode[0] == 1
+                else "```UNABLE TO LOAD LAB SUBJECTS\n● Please ensure you are logged in (/login) and try again.```"
+            )
+            await callback_query.edit_message_text(err_text, reply_markup=BACK_TO_USER_BUTTON)
+            return
         if ui_mode[0] == 0:
             LAB_RECORD_TEXT = """```Available Subjects
 ● Select the subject you want```"""
         else:
             LAB_RECORD_TEXT = """**Available Subjects**\n
 ● Select the subject you want"""
-        lab_details = await lab_operations.fetch_available_labs(bot,message_)
         # Deserialize the lab_details data
         LAB_RECORD_BUTTONS = [
             [InlineKeyboardButton(subject_name, callback_data=f"lab_record_select_{subject_code}")]
@@ -1451,6 +1461,9 @@ Selecting the CIE Option may temporarily slow down other operations due to loadi
         chat_id = _message.chat.id
         selected_subject = callback_query.data.split("lab_record_select_")[1]
         lab_details = await lab_operations.fetch_available_labs(bot,_message)
+        if not isinstance(lab_details, dict):
+            await callback_query.edit_message_text("Unable to load lab details right now. Please try /login again.", reply_markup=BACK_TO_USER_BUTTON)
+            return
         subject_name = await lab_operations.get_subject_name(selected_subject,lab_details)
         ui_mode = await user_settings.fetch_ui_bool(chat_id) or (0,)
         if ui_mode[0] == 0:
@@ -1484,6 +1497,12 @@ Selected:
         user_lab_details = await lab_operations.user_lab_data(bot,chat_id)
         experiment_names = await lab_operations.fetch_experiment_names_html(bot,chat_id,user_lab_details,selected_subject)
         all_submitted_lab_records = await lab_operations.fetch_submitted_lab_records(bot,chat_id,user_lab_details,selected_subject)
+        if not isinstance(user_lab_details, dict) or not experiment_names or all_submitted_lab_records is None:
+            await callback_query.edit_message_text(
+                "Unable to load lab upload details right now. Please try /login again.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"lab_record_select_{selected_subject}")]]),
+            )
+            return
         week_details = await lab_operations.get_week_details(experiment_names,all_submitted_lab_records,False,False,True,False)
         ui_mode = await user_settings.fetch_ui_bool(chat_id) or (0,)
         if ui_mode[0] == 0:
@@ -1556,13 +1575,19 @@ Selected:
             await tdatabase.store_lab_info(chat_id,None,subject_code,week_no,get_title=False)
             SEND_DETAILS_TEXT = f"● Send the PDF File\n\n● Send the title\n\n⫸ Title Format :\n\n● How To Send Title:\n\nTitle : Title of Experiment\n\n● Example:\n\nTitle : Introduction to Python"
         elif title_mode[0] == 1:
-            await tdatabase.store_pdf_status(chat_id,1)
             user_data = await lab_operations.user_lab_data(bot,chat_id)
             experiment_names = await lab_operations.fetch_experiment_names_html(bot,chat_id,user_data,subject_code)
+            if not isinstance(user_data, dict) or not experiment_names:
+                await callback_query.edit_message_text(
+                    "Unable to fetch experiment details right now. Please try /login again.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"lab_record_select_{subject_code}")]]),
+                )
+                return
+            await tdatabase.store_pdf_status(chat_id,1)
             title_of_experiment = await lab_operations.get_experiment_title(experiment_names,week_no)
             await tdatabase.store_lab_info(chat_id,title_of_experiment,subject_code,week_no,get_title=True)
             SEND_DETAILS_TEXT = f"● Send the PDF File"
-        await callback_query.message.delete()
+        await operations.safe_delete_message(callback_query.message)
         await bot.send_message(chat_id,SEND_DETAILS_TEXT)
     elif callback_query.data == "confirm_lab_upload":
         message_ = callback_query.message
@@ -1570,7 +1595,7 @@ Selected:
         required_info = await tdatabase.fetch_required_lab_info(chat_id)
         if required_info:
             title, subject_code, week_no = required_info
-            await message_.delete()
+            await operations.safe_delete_message(message_)
             await lab_operations.upload_lab_record(
                 bot,
                 message_,
@@ -1620,6 +1645,12 @@ Selected:
         user_lab_details = await lab_operations.user_lab_data(bot,chat_id)
         experiment_names = await lab_operations.fetch_experiment_names_html(bot,chat_id,user_lab_details,selected_subject)
         all_submitted_lab_records = await lab_operations.fetch_submitted_lab_records(bot,chat_id,user_lab_details,selected_subject)
+        if not isinstance(user_lab_details, dict) or not experiment_names or all_submitted_lab_records is None:
+            await callback_query.edit_message_text(
+                "Unable to load submitted lab records right now. Please try /login again.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"lab_record_select_{selected_subject}")]]),
+            )
+            return
         week_details = await lab_operations.get_week_details(experiment_names,all_submitted_lab_records,False,True,False,False)
         ui_mode = await user_settings.fetch_ui_bool(chat_id) or (0,)
         if ui_mode[0] == 0:
@@ -1690,6 +1721,12 @@ Selected:
         user_lab_details = await lab_operations.user_lab_data(bot,chat_id)
         lab_record_url = await lab_operations.get_view_pdf_url(subject_code,user_lab_details,week_no)
         all_submitted_lab_records = await lab_operations.fetch_submitted_lab_records(bot,chat_id,user_lab_details,subject_code)
+        if not lab_record_url or all_submitted_lab_records is None:
+            await callback_query.edit_message_text(
+                "Unable to load lab record details right now. Please try /login again.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"view_lab_record_{subject_code}")]]),
+            )
+            return
         marks = await lab_operations.get_marks_by_week(all_submitted_lab_records,week_no)
         ui_mode = await user_settings.fetch_ui_bool(chat_id) or (0,)
         if ui_mode[0] == 0:
@@ -1714,6 +1751,12 @@ Selected:
         user_lab_details = await lab_operations.user_lab_data(bot,chat_id)
         experiment_names = await lab_operations.fetch_experiment_names_html(bot,chat_id,user_lab_details,subject_code)
         all_submitted_lab_records = await lab_operations.fetch_submitted_lab_records(bot,chat_id,user_lab_details,subject_code)
+        if not isinstance(user_lab_details, dict) or not experiment_names or all_submitted_lab_records is None:
+            await callback_query.edit_message_text(
+                "Unable to load deletable lab records right now. Please try /login again.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"lab_record_select_{subject_code}")]]),
+            )
+            return
         week_details = await lab_operations.get_week_details(experiment_names,all_submitted_lab_records,False,False,False,True)
         ui_mode = await user_settings.fetch_ui_bool(chat_id) or (0,)
         if ui_mode[0] == 0:
@@ -1792,8 +1835,10 @@ Selected:
         subject_code,week_no = subject_and_week.split("-")
         user_data = await lab_operations.user_lab_data(bot,chat_id)
         deletion_data = await lab_operations.delete_lab_record(bot,chat_id,subject_code,user_data,week_no)
-        status = deletion_data['status'].upper()
-        status_message = deletion_data['msg']
+        if not isinstance(deletion_data, dict):
+            deletion_data = {"status": "error", "msg": "Failed to delete lab record."}
+        status = str(deletion_data.get('status', 'error')).upper()
+        status_message = deletion_data.get('msg', 'Unknown error')
         ui_mode = await user_settings.fetch_ui_bool(chat_id) or (0,)
         if ui_mode[0] == 0:
             DELETION_TEXT = f"""

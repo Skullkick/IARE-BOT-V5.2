@@ -344,7 +344,8 @@ async def _callback_function(bot,callback_query):
     to general user buttons.
     """
     try:
-        if "manager" in callback_query.data:
+        cb_data = getattr(callback_query, "data", None) or ""
+        if "manager" in cb_data:
             await manager_buttons.manager_callback_function(bot, callback_query)
         else:
             await buttons.callback_function(bot, callback_query)
@@ -426,10 +427,25 @@ async def start_healthcheck_server(port: int = 3000):
 async def main(bot):
     """Application bootstrap.
 
-    Creates required tables across storage backends and synchronizes state
-    between them on startup.
+    Starts the healthcheck server immediately so container readiness probes pass
+    while databases initialize and synchronize, then wires background janitors.
     """
     try:
+        # 0. Start HTTP healthcheck (or SSE MCP on same port) immediately so Docker/Coolify
+        # probes succeed during slow PostgreSQL-to-SQLite startup synchronization.
+        port_val = os.environ.get("PORT") or os.environ.get("HEALTHCHECK_PORT") or "3000"
+        mcp_enabled = os.environ.get("ENABLE_MCP_SERVER", "").strip().lower() in ("1", "true", "yes", "on")
+        mcp_transport = os.environ.get("MCP_TRANSPORT", "").strip().lower()
+        raw_mcp_port = os.environ.get("MCP_PORT") or os.environ.get("PORT") or "8000"
+        mcp_port = int(raw_mcp_port) if str(raw_mcp_port).isdigit() else 8000
+        port_num = int(port_val) if str(port_val).isdigit() else 3000
+        mcp_serves_health = mcp_enabled and mcp_transport == "sse" and mcp_port == port_num
+
+        if mcp_serves_health:
+            start_mcp_server_if_enabled()
+        else:
+            await start_healthcheck_server(port_num)
+
         # 1. Initialize all local SQLite databases first
         await tdatabase.create_all_tdatabase_tables()
         await user_settings.create_user_settings_tables()
@@ -444,17 +460,9 @@ async def main(bot):
             logging.warning("PostgreSQL connection pool unavailable. Bot will operate using local SQLite storage.")
             print("[INFO] PostgreSQL unreachable. Operating with local SQLite storage.")
 
-        # 3. Start background services & HTTP healthcheck server
-        start_mcp_server_if_enabled()
-
-        port_val = os.environ.get("PORT") or os.environ.get("HEALTHCHECK_PORT")
-        if port_val and port_val.isdigit():
-            port_num = int(port_val)
-            mcp_enabled = os.environ.get("ENABLE_MCP_SERVER", "").strip().lower() in ("1", "true", "yes", "on")
-            mcp_transport = os.environ.get("MCP_TRANSPORT", "").strip().lower()
-            mcp_port = int(os.environ.get("MCP_PORT") or os.environ.get("PORT") or "8000")
-            if not (mcp_enabled and mcp_transport == "sse" and mcp_port == port_num):
-                await start_healthcheck_server(port_num)
+        # 3. Start MCP server on its own port if enabled and not already started
+        if not mcp_serves_health:
+            start_mcp_server_if_enabled()
 
         # 4. Clean up any stale PDFs (> 30 mins) and start background janitor loop
         stale_purged = labs_handler.cleanup_stale_pdfs(max_age_seconds=1800)

@@ -127,4 +127,69 @@ async def test_start_healthcheck_server():
         await server.wait_closed()
 
 
+@pytest.mark.asyncio
+async def test_main_starts_healthcheck_before_sync_databases(monkeypatch):
+    """Verify main() starts the HTTP healthcheck server BEFORE running sync_databases()."""
+    import main
+    from DATABASE import tdatabase, user_settings, managers_handler, pgdatabase
+    from METHODS import operations, labs_handler, manager_operations
+
+    call_order = []
+
+    async def fake_healthcheck(port=3000):
+        call_order.append(("healthcheck", port))
+        return MagicMock()
+
+    async def fake_sync(bot):
+        call_order.append(("sync_databases", None))
+
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("HEALTHCHECK_PORT", raising=False)
+    monkeypatch.delenv("ENABLE_MCP_SERVER", raising=False)
+    monkeypatch.setattr(main, "start_healthcheck_server", fake_healthcheck)
+    monkeypatch.setattr(tdatabase, "create_all_tdatabase_tables", AsyncMock())
+    monkeypatch.setattr(user_settings, "create_user_settings_tables", AsyncMock())
+    monkeypatch.setattr(managers_handler, "create_required_bot_manager_tables", AsyncMock())
+    monkeypatch.setattr(pgdatabase, "init_pg_pool", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr(pgdatabase, "create_all_pgdatabase_tables", AsyncMock())
+    monkeypatch.setattr(operations, "sync_databases", fake_sync)
+    monkeypatch.setattr(labs_handler, "cleanup_stale_pdfs", MagicMock(return_value=0))
+    monkeypatch.setattr(labs_handler, "start_pdf_cleanup_loop", AsyncMock())
+    monkeypatch.setattr(tdatabase, "cleanup_stale_lab_uploads", AsyncMock(return_value=0))
+    monkeypatch.setattr(manager_operations, "start_daily_maintenance_loop", AsyncMock())
+    monkeypatch.setattr(main.asyncio, "create_task", lambda coro: (coro.close() if hasattr(coro, "close") else None, MagicMock())[1])
+
+    await main.main(MagicMock())
+
+    assert ("healthcheck", 3000) in call_order
+    assert ("sync_databases", None) in call_order
+    assert call_order.index(("healthcheck", 3000)) < call_order.index(("sync_databases", None))
+
+
+@pytest.mark.asyncio
+async def test_callback_function_handles_none_data(monkeypatch):
+    """Verify _callback_function does not crash when callback_query.data is None."""
+    import main
+    from Buttons import buttons
+
+    mock_bot = AsyncMock()
+    mock_query = MagicMock()
+    mock_query.data = None
+    monkeypatch.setattr(buttons, "callback_function", AsyncMock())
+
+    await main._callback_function(mock_bot, mock_query)
+    buttons.callback_function.assert_awaited_once_with(mock_bot, mock_query)
+
+
+@pytest.mark.asyncio
+async def test_safe_delete_message_handles_forbidden():
+    """Verify safe_delete_message returns False instead of raising on 403 MESSAGE_DELETE_FORBIDDEN."""
+    from METHODS import operations
+
+    msg = MagicMock()
+    msg.id = 42
+    msg.delete = AsyncMock(side_effect=Exception("403 MESSAGE_DELETE_FORBIDDEN"))
+
+    assert await operations.safe_delete_message(msg) is False
+    assert await operations.safe_delete_message(None) is False
 

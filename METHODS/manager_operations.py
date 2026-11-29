@@ -461,7 +461,7 @@ async def add_admin_by_authorization(bot,message):
         await managers_handler.store_as_admin(admin_name,chat_id)
         await pgdatabase.store_as_admin(admin_name,chat_id)
         await bot.send_message(chat_id,"Authorized Successfully for Admin access, use \"/admin\" to start admin panel.")
-        await message.delete()
+        await operations.safe_delete_message(message)
 
 async def announcement_to_all_users(bot, message):
     """

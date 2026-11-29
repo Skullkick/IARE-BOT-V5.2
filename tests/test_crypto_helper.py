@@ -49,3 +49,16 @@ def test_crypto_long_password():
     long_pass = "A" * 10000
     encrypted = crypto_helper.encrypt_password(long_pass)
     assert crypto_helper.decrypt_password(encrypted) == long_pass
+
+
+def test_crypto_decrypts_fallback_key_when_encryption_key_set(monkeypatch):
+    """Verify legacy fallback-encrypted tokens decrypt cleanly even after ENCRYPTION_KEY is enabled."""
+    from cryptography.fernet import Fernet
+
+    fallback_fernet = crypto_helper._derive_fallback_fernet()
+    legacy_token = fallback_fernet.encrypt(b"LegacyUserPass!").decode("utf-8")
+
+    monkeypatch.setattr(crypto_helper, "_fernet", Fernet(Fernet.generate_key()))
+    monkeypatch.setattr(crypto_helper, "_fallback_fernet", fallback_fernet)
+
+    assert crypto_helper.decrypt_password(legacy_token) == "LegacyUserPass!"

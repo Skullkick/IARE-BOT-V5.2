@@ -373,3 +373,61 @@ async def test_cancel_command_deletes_all_user_pdfs(mock_bot, mock_message):
     assert mock_bot.send_message.called
 
 
+async def test_user_lab_data_returns_details_after_silent_relogin(mock_bot, monkeypatch):
+    """Verify user_lab_data returns parsed dict after silent re-login instead of None."""
+    import json
+    chat_id = 551122
+    await tdatabase.create_all_tdatabase_tables()
+    await user_settings.create_user_settings_tables()
+    await tdatabase.store_user_session(chat_id, json.dumps({"username": "22951A0501", "cookies": {"PHPSESSID": "old"}}), "22951A0501")
+    await tdatabase.store_credentials_in_database(chat_id, "22951A0501", "secret")
+
+    login_html = "<title>Samvidha - Campus Management Portal - IARE</title>"
+    lab_html = """
+    <input id="ay" value="2026-27" />
+    <input id="rollno" value="22951A0501" />
+    <input id="current_sem" value="5" />
+    <input id="lab_batch_no" value="B1" />
+    <input id="dept_id" value="05" />
+    <input id="sec" value="A" />
+    """
+    calls = {"count": 0}
+
+    async def fake_fetch(url, cookies):
+        calls["count"] += 1
+        return login_html if calls["count"] == 1 else lab_html
+
+    monkeypatch.setattr(lab_operations, "async_fetch_page", fake_fetch)
+    monkeypatch.setattr(lab_operations.operations, "silent_logout_user_if_logged_out", AsyncMock())
+
+    details = await lab_operations.user_lab_data(mock_bot, chat_id)
+    assert isinstance(details, dict)
+    assert details["ay"] == "2026-27"
+    assert details["roll_no"] == "22951A0501"
+
+
+async def test_upload_pdf_handles_none_user_details(mock_bot, mock_message):
+    """Verify upload_pdf returns structured error instead of TypeError when user_details is None."""
+    res = await lab_operations.upload_pdf(mock_bot, mock_message, "CS101", None, {"week_no": 1})
+    assert isinstance(res, dict)
+    assert res["status"] == "error"
+
+
+async def test_lab_record_subject_handles_none_labs(mock_bot, monkeypatch):
+    """Verify lab_record_subject callback handles None from fetch_available_labs without AttributeError."""
+    from Buttons import buttons
+    await user_settings.create_user_settings_tables()
+
+    mock_cb = MagicMock()
+    mock_cb.data = "lab_record_subject"
+    mock_cb.message = MagicMock()
+    mock_cb.message.chat.id = 889900
+    mock_cb.answer = AsyncMock()
+    mock_cb.edit_message_text = AsyncMock()
+
+    monkeypatch.setattr(lab_operations, "fetch_available_labs", AsyncMock(return_value=None))
+
+    await buttons.callback_function(mock_bot, mock_cb)
+    mock_cb.edit_message_text.assert_awaited_once()
+
+

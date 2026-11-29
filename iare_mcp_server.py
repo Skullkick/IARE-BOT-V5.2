@@ -540,14 +540,15 @@ async def broadcast_announcement(
 
 class MCPAuthMiddleware(BaseHTTPMiddleware):
     """
-    HTTP middleware enforcing password authentication for remote MCP clients.
+    HTTP middleware handling healthcheck endpoints and optional password auth
+    for remote MCP clients.
     Supports:
     - Authorization: Bearer <password>
     - X-MCP-Password: <password>
     - X-API-Key: <password>
     - Query parameter: ?password=<password> or ?token=<password>
     """
-    def __init__(self, app, password: str):
+    def __init__(self, app, password: Optional[str] = None):
         super().__init__(app)
         self.expected_password = password
 
@@ -560,6 +561,9 @@ class MCPAuthMiddleware(BaseHTTPMiddleware):
         if request.url.path in ("/", "/health", "/healthz", "/ping"):
             from starlette.responses import JSONResponse
             return JSONResponse({"status": "healthy", "service": "iare-mcp-server"})
+
+        if not self.expected_password:
+            return await call_next(request)
 
         auth_header = request.headers.get("authorization", "")
         bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else None
@@ -576,13 +580,13 @@ class MCPAuthMiddleware(BaseHTTPMiddleware):
 
 
 def get_sse_app_with_auth(host: str = "0.0.0.0", password: Optional[str] = None):
-    """Return the Starlette SSE application with optional password protection middleware."""
+    """Return the Starlette SSE application with healthcheck and optional password middleware."""
     app = mcp.sse_app(host=host)
     if password:
         logger.info("Enabling MCP password protection middleware.")
-        app.add_middleware(MCPAuthMiddleware, password=password)
     else:
         logger.info("MCP password protection is disabled (MCP_PASSWORD is not set).")
+    app.add_middleware(MCPAuthMiddleware, password=password)
     return app
 
 

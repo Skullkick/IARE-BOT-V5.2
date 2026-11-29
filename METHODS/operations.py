@@ -23,7 +23,7 @@ import json,uuid,os,pyqrcode,random,re,shlex
 from METHODS.portal_client import perform_async_login, async_fetch_page, async_logout_portal, invalidate_user_cache, get_soup, get_http_client
 from pytz import timezone
 from datetime import datetime
-import io,shutil
+import io,shutil,logging
 
 
 login_message_updated_ui = f"""
@@ -50,6 +50,17 @@ NO USER FOUND
 /login 22951A0000 iare_unoffical_bot"""
 
 
+
+async def safe_delete_message(message) -> bool:
+    """Attempt to delete a Telegram message without failing on 403 MESSAGE_DELETE_FORBIDDEN."""
+    if not message:
+        return False
+    try:
+        await message.delete()
+        return True
+    except Exception as exc:
+        logging.debug("Could not delete message %s: %s", getattr(message, "id", "?"), exc)
+        return False
 
 async def get_indian_time():
     """Return current datetime in Asia/Kolkata timezone."""
@@ -221,7 +232,7 @@ Wrap your password in quotes:
     if await tdatabase.load_user_session(chat_id): # Tries to get the cookies from the database.If found, it displays that you are already logged in.
         await message.reply("You are already logged in.")
         await buttons.start_user_buttons(bot,message)
-        await message.delete()
+        await safe_delete_message(message)
         return
 
     session_data = await perform_login(username, password)
@@ -230,7 +241,12 @@ Wrap your password in quotes:
     if session_data:
         await tdatabase.store_user_session(chat_id, json.dumps(session_data), username)
         await tdatabase.store_username(username)
-        await message.delete()
+        deleted = await safe_delete_message(message)
+        if not deleted and isinstance(chat_id, int) and chat_id < 0:
+            await bot.send_message(
+                chat_id,
+                "⚠️ Could not delete your login message (missing Delete Messages permission in this group). Please delete it manually to keep your password private."
+            )
         await bot.send_message(chat_id,text="Login successful!")
         if await pgdatabase.check_chat_id_in_pgb(chat_id) is False:
 
