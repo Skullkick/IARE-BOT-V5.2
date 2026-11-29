@@ -118,9 +118,8 @@ If you have saved credentials on your device but want to temporarily check a fri
 1. Tap the standard **Logout** button on the main menu (do NOT tap "Remove" or "Remove and Logout").
 2. Log in with your friend's credentials:
    `/login <FRIEND_ROLL> <FRIEND_PASSWORD>`
-3. When prompted to save credentials, select **No**.
-4. Check their attendance, marks, or records.
-5. When finished, tap **Logout** again.
+3. Check their attendance, marks, or records.
+4. When finished, tap **Logout** again.
 Because your original credentials were never removed, pressing any menu button (like Attendance) will automatically restore your own account in the background!
 
 **Removing Saved Credentials:**
@@ -249,9 +248,8 @@ Maintainers reply directly in Telegram!
 ● Friend's Account Login Trick:
 1. Tap standard "Logout" button on main menu (do NOT tap Remove).
 2. Login: /login <FRIEND_ROLL> <PASSWORD>
-3. When prompted to save credentials, select "No".
-4. Check their attendance, marks, or records.
-5. When finished, tap "Logout" again.
+3. Check their attendance, marks, or records.
+4. When finished, tap "Logout" again.
 Your original credentials are never deleted. Pressing any menu button automatically restores your account in the background!
 
 ● Removing Credentials:

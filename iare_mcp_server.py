@@ -18,6 +18,8 @@ Architecture:
 import os
 import sys
 import time
+import html
+import fnmatch
 import asyncio
 import sqlite3
 import logging
@@ -56,20 +58,33 @@ async def _send_telegram_message(
     chat_id: int,
     text: str,
     headers: Optional[Dict[str, str]] = None,
+    parse_mode: str = "Markdown",
 ):
-    """Send a Telegram message with Markdown, retrying as plain text on entity parse errors."""
-    kwargs: Dict[str, Any] = {"json": {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}}
+    """Send a Telegram message with the given parse_mode, retrying as plain text on entity parse errors."""
+    kwargs: Dict[str, Any] = {"json": {"chat_id": chat_id, "text": text, "parse_mode": parse_mode}}
     if headers:
         kwargs["headers"] = headers
 
     resp = await client.post(telegram_url, **kwargs)
     if resp.status_code == 400 and "parse" in (getattr(resp, "text", "") or "").lower():
-        logger.warning("Telegram Markdown parse failed for chat %s; retrying as plain text.", chat_id)
+        logger.warning("Telegram %s parse failed for chat %s; retrying as plain text.", parse_mode, chat_id)
         fallback_kwargs: Dict[str, Any] = {"json": {"chat_id": chat_id, "text": text}}
         if headers:
             fallback_kwargs["headers"] = headers
         resp = await client.post(telegram_url, **fallback_kwargs)
     return resp
+
+
+def _format_announcement_html(text: str, is_traditional: bool, is_preview: bool = False) -> str:
+    """Format announcement text as Telegram HTML matching Updated UI or Traditional UI."""
+    escaped = html.escape(text)
+    if is_traditional:
+        body = f"<b>ANNOUNCEMENT</b>\n\n{escaped}"
+    else:
+        body = f'<pre><code class="language-ANNOUNCEMENT">{escaped}</code></pre>'
+    if is_preview:
+        return f"📢 <b>[ANNOUNCEMENT PREVIEW - NOT SENT TO USERS]</b>\n\n{body}"
+    return body
 
 
 @mcp.tool()
@@ -337,6 +352,70 @@ async def get_user_profile_context(chat_id: int) -> Dict[str, Any]:
     }
 
 
+def _matches_username_pattern(username: Optional[str], patterns: List[str]) -> bool:
+    """Return True if username matches any case-insensitive prefix or wildcard pattern."""
+    if not username:
+        return False
+    uname = str(username).strip().lower()
+    if not uname:
+        return False
+    for pat in patterns:
+        if any(ch in pat for ch in ("*", "?", "[")):
+            if fnmatch.fnmatchcase(uname, pat):
+                return True
+        elif uname.startswith(pat):
+            return True
+    return False
+
+
+async def _get_pattern_recipient_chat_ids(username_pattern: str) -> List[int]:
+    """Fetch unique chat IDs whose roll number/username matches comma-separated patterns (e.g. '23951a,23955a')."""
+    patterns = [p.strip().lower() for p in str(username_pattern).split(",") if p.strip()]
+    if not patterns:
+        return []
+
+    matched_cids = set()
+
+    # 1. PostgreSQL user_credentials (authoritative persistent store)
+    try:
+        conn = await pgdatabase.connect_pg_database()
+        try:
+            rows = await conn.fetch("SELECT chat_id, username FROM user_credentials")
+            for row in rows or []:
+                cid = row["chat_id"] if isinstance(row, dict) or hasattr(row, "keys") else row[0]
+                uname = row["username"] if isinstance(row, dict) or hasattr(row, "keys") else row[1]
+                if cid and _matches_username_pattern(uname, patterns):
+                    matched_cids.add(int(cid))
+        finally:
+            await conn.close()
+    except Exception as exc:
+        logger.warning(f"Could not query pattern users from Postgres: {exc}")
+
+    # 2. Local SQLite credentials fallback
+    try:
+        with sqlite3.connect(tdatabase.CREDENTIALS_DATABASE) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT chat_id, username FROM credentials")
+            for cid, uname in cursor.fetchall():
+                if cid and _matches_username_pattern(uname, patterns):
+                    matched_cids.add(int(cid))
+    except Exception:
+        pass
+
+    # 3. Local SQLite active sessions fallback
+    try:
+        with sqlite3.connect(tdatabase.DATABASE_FILE) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT chat_id, user_id FROM sessions")
+            for cid, uname in cursor.fetchall():
+                if cid and _matches_username_pattern(uname, patterns):
+                    matched_cids.add(int(cid))
+    except Exception:
+        pass
+
+    return sorted(matched_cids)
+
+
 async def _get_recipient_chat_ids(target: str = "admins") -> List[int]:
     """Fetch unique chat IDs for broadcast targeting."""
     admin_ids = await managers_handler.fetch_admin_chat_ids() or []
@@ -416,12 +495,24 @@ async def draft_announcement(
             preview_sent = True
             preview_sent_count = len(recipients)
         else:
-            preview_msg = f"📢 **[ANNOUNCEMENT PREVIEW - NOT SENT TO USERS]**\n\n{msg_traditional_ui}"
             telegram_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
             async with httpx.AsyncClient(timeout=10.0) as client:
                 for target_id in recipients:
                     try:
-                        resp = await _send_telegram_message(client, telegram_url, target_id, preview_msg)
+                        ui_mode = None
+                        try:
+                            ui_mode = await user_settings.fetch_ui_bool(target_id)
+                        except Exception:
+                            pass
+                        is_traditional = bool(ui_mode and ui_mode[0] == 1)
+                        preview_html = _format_announcement_html(text, is_traditional=is_traditional, is_preview=True)
+                        resp = await _send_telegram_message(
+                            client,
+                            telegram_url,
+                            target_id,
+                            preview_html,
+                            parse_mode="HTML",
+                        )
                         if resp.status_code == 200:
                             preview_sent_count += 1
                         else:
@@ -453,20 +544,25 @@ async def broadcast_announcement(
     announcement_text: str,
     target: str = "admins",
     reason: Optional[str] = None,
-    recipient_chat_id: Optional[int] = None
+    recipient_chat_id: Optional[int] = None,
+    username_pattern: Optional[str] = None,
+    dry_run: bool = False
 ) -> Dict[str, Any]:
     """
     Broadcasts an announcement to users using an asynchronous queue worker engine.
     - target='admins' (Default/Safe): Broadcasts only to bot admins and maintainers.
     - target='all': Broadcasts to all registered students and managers.
     - target='single' (or passing recipient_chat_id): Sends only to that single Telegram chat_id.
-    Adapts the battle-tested worker pool and FloodWait/429 retry architecture from manager_operations.py.
+    - target='pattern' (or passing username_pattern, e.g. '23951a' or '23951a,23955a'):
+      Matches roll numbers case-insensitively by prefix or wildcard (*, ?).
+    - dry_run=True: Returns matched recipient count without sending any Telegram messages.
+    Respects each recipient's Updated UI vs Traditional UI preference.
     """
     if not announcement_text or not announcement_text.strip():
         return {"status": "error", "reason": "Announcement text cannot be empty."}
 
-    if target not in ("admins", "all", "single"):
-        return {"status": "error", "reason": f"Invalid target '{target}'. Must be 'admins', 'all', or 'single'."}
+    if target not in ("admins", "all", "single", "pattern"):
+        return {"status": "error", "reason": f"Invalid target '{target}'. Must be 'admins', 'all', 'single', or 'pattern'."}
 
     if recipient_chat_id is not None:
         if int(recipient_chat_id) == 0:
@@ -475,17 +571,35 @@ async def broadcast_announcement(
         effective_target = "single"
     elif target == "single":
         return {"status": "error", "reason": "recipient_chat_id is required when target='single'."}
+    elif username_pattern is not None and str(username_pattern).strip():
+        chat_ids = await _get_pattern_recipient_chat_ids(username_pattern)
+        effective_target = "pattern"
+    elif target == "pattern":
+        return {"status": "error", "reason": "username_pattern is required when target='pattern' (e.g. '23951a,23955a')."}
     else:
         chat_ids = await _get_recipient_chat_ids(target=target)
         effective_target = target
 
     total_users = len(chat_ids)
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "target": effective_target,
+            "username_pattern": username_pattern,
+            "recipient_chat_id": recipient_chat_id,
+            "matched_recipients": total_users,
+        }
     if total_users == 0:
-        return {"status": "no_recipients", "total_recipients": 0, "successful": 0, "failed": 0}
+        return {
+            "status": "no_recipients",
+            "target": effective_target,
+            "username_pattern": username_pattern,
+            "total_recipients": 0,
+            "successful": 0,
+            "failed": 0,
+        }
 
     text = announcement_text.strip()
-    msg_updated_ui = f"```ANNOUNCEMENT\n{text}\n```"
-    msg_traditional_ui = f"**ANNOUNCEMENT**\n\n{text}"
 
     bot_token = os.environ.get("BOT_TOKEN")
     start_time = time.perf_counter()
@@ -498,6 +612,7 @@ async def broadcast_announcement(
             "status": "completed",
             "simulated": True,
             "target": effective_target,
+            "username_pattern": username_pattern,
             "recipient_chat_id": recipient_chat_id,
             "total_recipients": total_users,
             "successful": total_users,
@@ -532,9 +647,16 @@ async def broadcast_announcement(
                         ui_mode = await user_settings.fetch_ui_bool(cid)
                     except Exception:
                         pass
-                    send_text = msg_traditional_ui if ui_mode and ui_mode[0] == 1 else msg_updated_ui
+                    is_traditional = bool(ui_mode and ui_mode[0] == 1)
+                    send_text = _format_announcement_html(text, is_traditional=is_traditional, is_preview=False)
 
-                    resp = await _send_telegram_message(client, telegram_url, cid, send_text)
+                    resp = await _send_telegram_message(
+                        client,
+                        telegram_url,
+                        cid,
+                        send_text,
+                        parse_mode="HTML",
+                    )
 
                     if resp.status_code == 200:
                         successful += 1
@@ -589,6 +711,7 @@ async def broadcast_announcement(
     return {
         "status": "completed",
         "target": effective_target,
+        "username_pattern": username_pattern,
         "recipient_chat_id": recipient_chat_id,
         "total_recipients": total_users,
         "successful": successful,

@@ -431,11 +431,11 @@ async def test_broadcast_announcement_all_target_with_ui_mode(monkeypatch):
     assert res["status"] == "completed"
     assert res["successful"] >= 3
 
-    # User 303 selected traditional UI -> starts with **ANNOUNCEMENT**
-    assert "**ANNOUNCEMENT**" in messages_by_chat[303]
+    # User 303 selected traditional UI -> bold HTML <b>ANNOUNCEMENT</b>
+    assert "<b>ANNOUNCEMENT</b>" in messages_by_chat[303]
 
-    # User 404 default UI -> code block ```ANNOUNCEMENT
-    assert "```ANNOUNCEMENT" in messages_by_chat[404]
+    # User 404 default UI -> code block <pre><code class="language-ANNOUNCEMENT">
+    assert '<pre><code class="language-ANNOUNCEMENT">' in messages_by_chat[404]
 
 
 @pytest.mark.asyncio
@@ -664,7 +664,7 @@ async def test_telegram_markdown_parse_fallback_across_tools(monkeypatch):
     async def mock_post(self, url, json=None, **kwargs):
         payloads.append(json)
         resp = MagicMock()
-        if json and json.get("parse_mode") == "Markdown":
+        if json and json.get("parse_mode") in ("Markdown", "HTML"):
             resp.status_code = 400
             resp.text = '{"ok":false,"error_code":400,"description":"Bad Request: can\'t parse entities"}'
             return resp
@@ -693,6 +693,8 @@ async def test_telegram_markdown_parse_fallback_across_tools(monkeypatch):
     assert draft_res["preview_failed_count"] == 0
     assert draft_res["preview_errors"] == []
     assert len(payloads) == 2
+    assert payloads[0]["parse_mode"] == "HTML"
+    assert "parse_mode" not in payloads[1]
 
     # 3. broadcast_announcement succeeds via plain-text retry
     payloads.clear()
@@ -702,6 +704,78 @@ async def test_telegram_markdown_parse_fallback_across_tools(monkeypatch):
     assert bcast_res["successful"] == 1
     assert bcast_res["failed"] == 0
     assert len(payloads) == 2
+    assert payloads[0]["parse_mode"] == "HTML"
+    assert "parse_mode" not in payloads[1]
+
+
+@pytest.mark.asyncio
+async def test_draft_announcement_respects_user_ui_setting(monkeypatch):
+    """Verify draft_announcement formats preview according to recipient's Updated vs Traditional UI setting."""
+    await user_settings.create_user_settings_tables()
+    await user_settings.set_user_default_settings(1001)  # Updated UI (0)
+    await user_settings.set_user_default_settings(1002)
+    await user_settings.set_traditional_ui_true(1002)  # Traditional UI (1)
+    monkeypatch.setenv("BOT_TOKEN", "mock_bot_token_abc")
+
+    sent_payloads = {}
+
+    async def mock_post(self, url, json=None, **kwargs):
+        sent_payloads[json["chat_id"]] = json
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+
+    res_updated = await iare_mcp_server.draft_announcement("UI test", send_preview=True, recipient_chat_id=1001)
+    assert res_updated["preview_sent_count"] == 1
+    assert '<pre><code class="language-ANNOUNCEMENT">UI test</code></pre>' in sent_payloads[1001]["text"]
+    assert sent_payloads[1001]["parse_mode"] == "HTML"
+
+    res_trad = await iare_mcp_server.draft_announcement("UI test", send_preview=True, recipient_chat_id=1002)
+    assert res_trad["preview_sent_count"] == 1
+    assert "<b>ANNOUNCEMENT</b>\n\nUI test" in sent_payloads[1002]["text"]
+    assert sent_payloads[1002]["parse_mode"] == "HTML"
+
+
+@pytest.mark.asyncio
+async def test_broadcast_announcement_username_pattern_filtering(monkeypatch):
+    """Verify broadcast_announcement can filter recipients by roll-number prefix/pattern and supports dry_run."""
+    await tdatabase.create_all_tdatabase_tables()
+    await user_settings.create_user_settings_tables()
+    await tdatabase.store_credentials_in_database(2001, "23951A0501", "pw1")
+    await tdatabase.store_credentials_in_database(2002, "23955a0404", "pw2")
+    await tdatabase.store_credentials_in_database(2003, "22951a66j9", "pw3")
+    monkeypatch.setattr(pgdatabase, "connect_pg_database", AsyncMock(side_effect=Exception("PG offline")))
+    monkeypatch.setenv("BOT_TOKEN", "mock_bot_token_abc")
+
+    sent_to = []
+
+    async def mock_post(self, url, json=None, **kwargs):
+        sent_to.append(json["chat_id"])
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+
+    # Dry run matches only 23951a and 23955a (not 22951a)
+    dry = await iare_mcp_server.broadcast_announcement(
+        "Batch notice", target="pattern", username_pattern="23951a, 23955a", dry_run=True
+    )
+    assert dry["status"] == "dry_run"
+    assert dry["matched_recipients"] == 2
+    assert sent_to == []
+
+    # Actual send targets only 2001 and 2002
+    res = await iare_mcp_server.broadcast_announcement(
+        "Batch notice", target="pattern", username_pattern="23951a, 23955a"
+    )
+    assert res["status"] == "completed"
+    assert res["target"] == "pattern"
+    assert res["total_recipients"] == 2
+    assert res["successful"] == 2
+    assert sorted(sent_to) == [2001, 2002]
 
 
 @pytest.mark.asyncio
