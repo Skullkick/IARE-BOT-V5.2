@@ -607,3 +607,45 @@ def test_dynamic_port_resolution(monkeypatch):
          patch("anyio.run"):
         iare_mcp_server.main()
     assert captured_ports[-1] == 9090
+
+
+@pytest.mark.asyncio
+async def test_single_user_targeting_draft_and_broadcast(monkeypatch):
+    """Verify draft_announcement and broadcast_announcement target only recipient_chat_id when set."""
+    monkeypatch.setattr(managers_handler, "fetch_admin_chat_ids", AsyncMock(return_value=[111, 222]))
+    monkeypatch.setattr(managers_handler, "fetch_maintainer_chat_ids", AsyncMock(return_value=[333]))
+    monkeypatch.setenv("BOT_TOKEN", "mock_bot_token_abc")
+
+    sent_to = []
+
+    async def mock_post(self, url, json=None, **kwargs):
+        sent_to.append(json["chat_id"])
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+
+    # 1. draft_announcement with recipient_chat_id sends preview only to that ID
+    draft_res = await iare_mcp_server.draft_announcement(
+        "Single test preview", send_preview=True, recipient_chat_id=987654
+    )
+    assert draft_res["success"] is True
+    assert draft_res["recipient_chat_id"] == 987654
+    assert draft_res["manager_recipients_count"] == 1
+    assert sent_to == [987654]
+
+    # 2. broadcast_announcement with target='single' requires recipient_chat_id
+    err_res = await iare_mcp_server.broadcast_announcement("Hello", target="single")
+    assert err_res["status"] == "error"
+
+    # 3. broadcast_announcement with recipient_chat_id sends only to that ID
+    sent_to.clear()
+    bcast_res = await iare_mcp_server.broadcast_announcement(
+        "Single test message", target="single", recipient_chat_id=987654
+    )
+    assert bcast_res["status"] == "completed"
+    assert bcast_res["target"] == "single"
+    assert bcast_res["total_recipients"] == 1
+    assert bcast_res["successful"] == 1
+    assert sent_to == [987654]

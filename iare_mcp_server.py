@@ -112,7 +112,7 @@ async def get_pending_reports(limit: int = 10) -> List[Dict[str, Any]]:
 
 
 @mcp.tool()
-async def send_reply(report_id: str, resolution_text: str) -> Dict[str, Any]:
+async def send_reply(report_id: str, resolution_text: str, notify_managers: bool = True) -> Dict[str, Any]:
     """
     Sends an official resolution message to the student who submitted the report.
     Non-conversational: only call this tool when a concrete, verified solution exists.
@@ -202,27 +202,28 @@ async def send_reply(report_id: str, resolution_text: str) -> Dict[str, Any]:
         except Exception as pg_err:
             logger.warning(f"Postgres update skipped or failed: {pg_err}")
 
-        # 5. Notify maintainers and admins
-        try:
-            admin_ids = await managers_handler.fetch_admin_chat_ids() or []
-            maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
-            all_managers = list(set(admin_ids + maintainer_ids))
-            admin_notice = (
-                f"🤖 **Report {report_id} Auto-Resolved by AI**\n\n"
-                f"**User:** @{username} (`{user_chat_id}`)\n"
-                f"**Resolution:**\n{clean_resolution}"
-            )
-            for m_id in all_managers:
-                try:
-                    await client.post(
-                        telegram_url,
-                        json={"chat_id": m_id, "text": admin_notice, "parse_mode": "Markdown"},
-                        headers=headers
-                    )
-                except Exception:
-                    pass
-        except Exception as notify_err:
-            logger.warning(f"Could not notify managers: {notify_err}")
+        # 5. Notify maintainers and admins (unless disabled for single-user test runs)
+        if notify_managers:
+            try:
+                admin_ids = await managers_handler.fetch_admin_chat_ids() or []
+                maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
+                all_managers = list(set(admin_ids + maintainer_ids))
+                admin_notice = (
+                    f"🤖 **Report {report_id} Auto-Resolved by AI**\n\n"
+                    f"**User:** @{username} (`{user_chat_id}`)\n"
+                    f"**Resolution:**\n{clean_resolution}"
+                )
+                for m_id in all_managers:
+                    try:
+                        await client.post(
+                            telegram_url,
+                            json={"chat_id": m_id, "text": admin_notice, "parse_mode": "Markdown"},
+                            headers=headers
+                        )
+                    except Exception:
+                        pass
+            except Exception as notify_err:
+                logger.warning(f"Could not notify managers: {notify_err}")
 
     return {
         "success": True,
@@ -353,11 +354,16 @@ async def _get_recipient_chat_ids(target: str = "admins") -> List[int]:
 
 
 @mcp.tool()
-async def draft_announcement(raw_text: str, send_preview: bool = True) -> Dict[str, Any]:
+async def draft_announcement(
+    raw_text: str,
+    send_preview: bool = True,
+    recipient_chat_id: Optional[int] = None
+) -> Dict[str, Any]:
     """
     Formats raw announcement text into Telegram-ready dual-UI templates
     (monospace code block for updated_ui and markdown for traditional_ui).
-    Optionally dispatches a test preview to maintainers/admins before any broadcast.
+    Optionally dispatches a test preview to a single recipient_chat_id or to all
+    maintainers/admins when recipient_chat_id is omitted.
     """
     if not raw_text or not raw_text.strip():
         return {"success": False, "status": "invalid_input", "reason": "Announcement text cannot be empty."}
@@ -367,12 +373,15 @@ async def draft_announcement(raw_text: str, send_preview: bool = True) -> Dict[s
     msg_traditional_ui = f"**ANNOUNCEMENT**\n\n{text}"
 
     preview_sent = False
-    admin_ids = await managers_handler.fetch_admin_chat_ids() or []
-    maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
-    all_managers = list(set(admin_ids + maintainer_ids))
+    if recipient_chat_id is not None:
+        recipients = [int(recipient_chat_id)]
+    else:
+        admin_ids = await managers_handler.fetch_admin_chat_ids() or []
+        maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
+        recipients = list(set(admin_ids + maintainer_ids))
 
     bot_token = os.environ.get("BOT_TOKEN")
-    if send_preview and all_managers:
+    if send_preview and recipients:
         if not bot_token:
             logger.info("Simulating announcement preview dispatch (no BOT_TOKEN set).")
             preview_sent = True
@@ -380,14 +389,14 @@ async def draft_announcement(raw_text: str, send_preview: bool = True) -> Dict[s
             preview_msg = f"📢 **[ANNOUNCEMENT PREVIEW - NOT SENT TO USERS]**\n\n{msg_traditional_ui}"
             telegram_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
             async with httpx.AsyncClient(timeout=10.0) as client:
-                for admin_id in all_managers:
+                for target_id in recipients:
                     try:
                         await client.post(
                             telegram_url,
-                            json={"chat_id": admin_id, "text": preview_msg, "parse_mode": "Markdown"}
+                            json={"chat_id": target_id, "text": preview_msg, "parse_mode": "Markdown"}
                         )
                     except Exception as e:
-                        logger.warning(f"Could not send preview to {admin_id}: {e}")
+                        logger.warning(f"Could not send preview to {target_id}: {e}")
             preview_sent = True
 
     return {
@@ -395,7 +404,8 @@ async def draft_announcement(raw_text: str, send_preview: bool = True) -> Dict[s
         "formatted_updated_ui": msg_updated_ui,
         "formatted_traditional_ui": msg_traditional_ui,
         "preview_sent_to_managers": preview_sent,
-        "manager_recipients_count": len(all_managers)
+        "manager_recipients_count": len(recipients),
+        "recipient_chat_id": recipient_chat_id,
     }
 
 
@@ -403,21 +413,33 @@ async def draft_announcement(raw_text: str, send_preview: bool = True) -> Dict[s
 async def broadcast_announcement(
     announcement_text: str,
     target: str = "admins",
-    reason: Optional[str] = None
+    reason: Optional[str] = None,
+    recipient_chat_id: Optional[int] = None
 ) -> Dict[str, Any]:
     """
     Broadcasts an announcement to users using an asynchronous queue worker engine.
     - target='admins' (Default/Safe): Broadcasts only to bot admins and maintainers.
     - target='all': Broadcasts to all registered students and managers.
+    - target='single' (or passing recipient_chat_id): Sends only to that single Telegram chat_id.
     Adapts the battle-tested worker pool and FloodWait/429 retry architecture from manager_operations.py.
     """
     if not announcement_text or not announcement_text.strip():
         return {"status": "error", "reason": "Announcement text cannot be empty."}
 
-    if target not in ("admins", "all"):
-        return {"status": "error", "reason": f"Invalid target '{target}'. Must be 'admins' or 'all'."}
+    if target not in ("admins", "all", "single"):
+        return {"status": "error", "reason": f"Invalid target '{target}'. Must be 'admins', 'all', or 'single'."}
 
-    chat_ids = await _get_recipient_chat_ids(target=target)
+    if recipient_chat_id is not None:
+        if int(recipient_chat_id) == 0:
+            return {"status": "error", "reason": "recipient_chat_id must be a non-zero Telegram chat ID."}
+        chat_ids = [int(recipient_chat_id)]
+        effective_target = "single"
+    elif target == "single":
+        return {"status": "error", "reason": "recipient_chat_id is required when target='single'."}
+    else:
+        chat_ids = await _get_recipient_chat_ids(target=target)
+        effective_target = target
+
     total_users = len(chat_ids)
     if total_users == 0:
         return {"status": "no_recipients", "total_recipients": 0, "successful": 0, "failed": 0}
@@ -431,12 +453,13 @@ async def broadcast_announcement(
 
     # In simulated / test mode (no token set)
     if not bot_token:
-        logger.info(f"Simulating broadcast to {total_users} recipients (target={target}).")
+        logger.info(f"Simulating broadcast to {total_users} recipients (target={effective_target}).")
         duration = round(time.perf_counter() - start_time, 2)
         return {
             "status": "completed",
             "simulated": True,
-            "target": target,
+            "target": effective_target,
+            "recipient_chat_id": recipient_chat_id,
             "total_recipients": total_users,
             "successful": total_users,
             "failed": 0,
@@ -508,13 +531,13 @@ async def broadcast_announcement(
         duration = round(time.perf_counter() - start_time, 2)
 
         # Notify managers when a full broadcast completes
-        if target == "all":
+        if effective_target == "all":
             admin_ids = await managers_handler.fetch_admin_chat_ids() or []
             maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
             all_managers = list(set(admin_ids + maintainer_ids))
             summary_notice = (
                 f"📢 **Broadcast Completed by AI**\n\n"
-                f"● **Target:** `{target}`\n"
+                f"● **Target:** `{effective_target}`\n"
                 f"● **Total:** {total_users}\n"
                 f"● **Successful:** {successful}\n"
                 f"● **Failed:** {failed}\n"
@@ -529,7 +552,8 @@ async def broadcast_announcement(
 
     return {
         "status": "completed",
-        "target": target,
+        "target": effective_target,
+        "recipient_chat_id": recipient_chat_id,
         "total_recipients": total_users,
         "successful": successful,
         "failed": failed,
