@@ -50,6 +50,28 @@ DEFAULT_SAMVIDHA_URL = "https://samvidha.iare.ac.in/index"
 DEFAULT_ERRORS_LOG = "bot_errors.log"
 
 
+async def _send_telegram_message(
+    client: httpx.AsyncClient,
+    telegram_url: str,
+    chat_id: int,
+    text: str,
+    headers: Optional[Dict[str, str]] = None,
+):
+    """Send a Telegram message with Markdown, retrying as plain text on entity parse errors."""
+    kwargs: Dict[str, Any] = {"json": {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}}
+    if headers:
+        kwargs["headers"] = headers
+
+    resp = await client.post(telegram_url, **kwargs)
+    if resp.status_code == 400 and "parse" in (getattr(resp, "text", "") or "").lower():
+        logger.warning("Telegram Markdown parse failed for chat %s; retrying as plain text.", chat_id)
+        fallback_kwargs: Dict[str, Any] = {"json": {"chat_id": chat_id, "text": text}}
+        if headers:
+            fallback_kwargs["headers"] = headers
+        resp = await client.post(telegram_url, **fallback_kwargs)
+    return resp
+
+
 @mcp.tool()
 async def check_portal_status(portal_url: str = DEFAULT_SAMVIDHA_URL) -> Dict[str, Any]:
     """
@@ -175,10 +197,12 @@ async def send_reply(report_id: str, resolution_text: str, notify_managers: bool
     async with httpx.AsyncClient(timeout=10.0) as client:
         # Send resolution to the student
         try:
-            resp = await client.post(
+            resp = await _send_telegram_message(
+                client,
                 telegram_url,
-                json={"chat_id": user_chat_id, "text": formatted_message, "parse_mode": "Markdown"},
-                headers=headers
+                user_chat_id,
+                formatted_message,
+                headers=headers,
             )
             if resp.status_code != 200:
                 logger.error(f"Telegram API error when sending to {user_chat_id}: {resp.text}")
@@ -215,10 +239,12 @@ async def send_reply(report_id: str, resolution_text: str, notify_managers: bool
                 )
                 for m_id in all_managers:
                     try:
-                        await client.post(
+                        await _send_telegram_message(
+                            client,
                             telegram_url,
-                            json={"chat_id": m_id, "text": admin_notice, "parse_mode": "Markdown"},
-                            headers=headers
+                            m_id,
+                            admin_notice,
+                            headers=headers,
                         )
                     except Exception:
                         pass
@@ -373,6 +399,9 @@ async def draft_announcement(
     msg_traditional_ui = f"**ANNOUNCEMENT**\n\n{text}"
 
     preview_sent = False
+    preview_sent_count = 0
+    preview_failed_count = 0
+    preview_errors: List[str] = []
     if recipient_chat_id is not None:
         recipients = [int(recipient_chat_id)]
     else:
@@ -385,25 +414,35 @@ async def draft_announcement(
         if not bot_token:
             logger.info("Simulating announcement preview dispatch (no BOT_TOKEN set).")
             preview_sent = True
+            preview_sent_count = len(recipients)
         else:
             preview_msg = f"📢 **[ANNOUNCEMENT PREVIEW - NOT SENT TO USERS]**\n\n{msg_traditional_ui}"
             telegram_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
             async with httpx.AsyncClient(timeout=10.0) as client:
                 for target_id in recipients:
                     try:
-                        await client.post(
-                            telegram_url,
-                            json={"chat_id": target_id, "text": preview_msg, "parse_mode": "Markdown"}
-                        )
+                        resp = await _send_telegram_message(client, telegram_url, target_id, preview_msg)
+                        if resp.status_code == 200:
+                            preview_sent_count += 1
+                        else:
+                            preview_failed_count += 1
+                            err_text = getattr(resp, "text", "") or f"HTTP {resp.status_code}"
+                            preview_errors.append(f"{target_id}: HTTP {resp.status_code} {err_text}")
+                            logger.warning(f"Failed sending preview to {target_id}: HTTP {resp.status_code} {err_text}")
                     except Exception as e:
+                        preview_failed_count += 1
+                        preview_errors.append(f"{target_id}: {e}")
                         logger.warning(f"Could not send preview to {target_id}: {e}")
-            preview_sent = True
+            preview_sent = preview_sent_count > 0
 
     return {
         "success": True,
         "formatted_updated_ui": msg_updated_ui,
         "formatted_traditional_ui": msg_traditional_ui,
         "preview_sent_to_managers": preview_sent,
+        "preview_sent_count": preview_sent_count,
+        "preview_failed_count": preview_failed_count,
+        "preview_errors": preview_errors,
         "manager_recipients_count": len(recipients),
         "recipient_chat_id": recipient_chat_id,
     }
@@ -495,10 +534,7 @@ async def broadcast_announcement(
                         pass
                     send_text = msg_traditional_ui if ui_mode and ui_mode[0] == 1 else msg_updated_ui
 
-                    resp = await client.post(
-                        telegram_url,
-                        json={"chat_id": cid, "text": send_text, "parse_mode": "Markdown"}
-                    )
+                    resp = await _send_telegram_message(client, telegram_url, cid, send_text)
 
                     if resp.status_code == 200:
                         successful += 1
@@ -546,7 +582,7 @@ async def broadcast_announcement(
             )
             for m_id in all_managers:
                 try:
-                    await client.post(telegram_url, json={"chat_id": m_id, "text": summary_notice, "parse_mode": "Markdown"})
+                    await _send_telegram_message(client, telegram_url, m_id, summary_notice)
                 except Exception:
                     pass
 

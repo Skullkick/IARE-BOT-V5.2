@@ -649,3 +649,78 @@ async def test_single_user_targeting_draft_and_broadcast(monkeypatch):
     assert bcast_res["total_recipients"] == 1
     assert bcast_res["successful"] == 1
     assert sent_to == [987654]
+
+
+@pytest.mark.asyncio
+async def test_telegram_markdown_parse_fallback_across_tools(monkeypatch):
+    """Verify send_reply, draft_announcement, and broadcast_announcement retry as plain text on Telegram 400 parse errors."""
+    await tdatabase.create_all_tdatabase_tables()
+    report_id = "rep_md_fallback"
+    await tdatabase.store_reports(report_id, "22951A0501", "Issue", 123456, None, None, 0)
+    monkeypatch.setenv("BOT_TOKEN", "mock_bot_token_abc")
+
+    payloads = []
+
+    async def mock_post(self, url, json=None, **kwargs):
+        payloads.append(json)
+        resp = MagicMock()
+        if json and json.get("parse_mode") == "Markdown":
+            resp.status_code = 400
+            resp.text = '{"ok":false,"error_code":400,"description":"Bad Request: can\'t parse entities"}'
+            return resp
+        resp.status_code = 200
+        resp.text = '{"ok":true}'
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+
+    # 1. send_reply with underscore succeeds via plain-text retry
+    reply_res = await iare_mcp_server.send_reply(
+        report_id, "Check bot_errors.log and send_reply status.", notify_managers=False
+    )
+    assert reply_res["success"] is True
+    assert len(payloads) == 2
+    assert payloads[0]["parse_mode"] == "Markdown"
+    assert "parse_mode" not in payloads[1]
+
+    # 2. draft_announcement succeeds via plain-text retry and reports accurate counts
+    payloads.clear()
+    draft_res = await iare_mcp_server.draft_announcement(
+        "Preview with send_reply and bot_errors.log", send_preview=True, recipient_chat_id=123456
+    )
+    assert draft_res["preview_sent_to_managers"] is True
+    assert draft_res["preview_sent_count"] == 1
+    assert draft_res["preview_failed_count"] == 0
+    assert draft_res["preview_errors"] == []
+    assert len(payloads) == 2
+
+    # 3. broadcast_announcement succeeds via plain-text retry
+    payloads.clear()
+    bcast_res = await iare_mcp_server.broadcast_announcement(
+        "Update on lab_upload_info fix", target="single", recipient_chat_id=123456
+    )
+    assert bcast_res["successful"] == 1
+    assert bcast_res["failed"] == 0
+    assert len(payloads) == 2
+
+
+@pytest.mark.asyncio
+async def test_draft_announcement_reports_failed_delivery_accurately(monkeypatch):
+    """Verify draft_announcement sets preview_sent_to_managers=False when Telegram returns non-200."""
+    monkeypatch.setenv("BOT_TOKEN", "mock_bot_token_abc")
+
+    async def mock_post(self, url, json=None, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 403
+        resp.text = '{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked"}'
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+
+    res = await iare_mcp_server.draft_announcement(
+        "Blocked test", send_preview=True, recipient_chat_id=999999
+    )
+    assert res["preview_sent_to_managers"] is False
+    assert res["preview_sent_count"] == 0
+    assert res["preview_failed_count"] == 1
+    assert len(res["preview_errors"]) == 1
