@@ -131,6 +131,12 @@ Because your original credentials were never removed, pressing any menu button (
 - `/admin` - Open admin dashboard
 - `/maintainer` - Open maintainer dashboard
 - `/announce <text>` - Broadcast announcement to active users
+- `/schedule_announce <time> | <target> | <text>` - Schedule an announcement (IST)
+- `/scheduled_list` - List scheduled announcements
+- `/edit_scheduled <id> | time=... | target=... | text=...` - Edit scheduled announcement
+- `/cancel_scheduled <id>` - Cancel scheduled announcement
+- `/update_announce <text>` - Set post-update on-use notice (shown once per user)
+- `/update_announce_status` / `/update_announce_clear` - Inspect or clear post-update notice
 - `/add_maintainer <chat_id>` - Add maintainer (or forward user's message)
 - `/rshow` - View pending student reports
 - `/reply <text>` - Reply to a student report (quote-reply)
@@ -265,8 +271,14 @@ Tap "Saved Username" on main menu, select your roll number, and tap "Remove".
 /admin - Open admin dashboard
 /maintainer - Open maintainer dashboard
 
-● Broadcast:
+● Broadcast & Scheduled Updates:
 /announce <text> - Broadcast to active users
+/schedule_announce <time> | <target> | <text> - Schedule (IST)
+/scheduled_list - List scheduled announcements
+/edit_scheduled <id> | time=... | target=... | text=... - Edit scheduled
+/cancel_scheduled <id> - Cancel scheduled
+/update_announce <text> - Post-update on-use notice
+/update_announce_status | /update_announce_clear
 
 ● Maintainers:
 /add_maintainer <chat_id> - Add maintainer

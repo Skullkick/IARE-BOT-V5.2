@@ -779,6 +779,61 @@ async def test_broadcast_announcement_username_pattern_filtering(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_mcp_scheduled_and_update_announcement_tools(monkeypatch):
+    """Verify schedule, list, edit, cancel, and post-update announcement MCP tools."""
+    await tdatabase.create_all_tdatabase_tables()
+    monkeypatch.setattr(pgdatabase, "store_scheduled_announcement", AsyncMock(return_value=True))
+    monkeypatch.setattr(pgdatabase, "set_update_announcement", AsyncMock(return_value=True))
+    monkeypatch.setattr(pgdatabase, "deactivate_update_announcements", AsyncMock(return_value=True))
+
+    # 1. Schedule announcement
+    sched = await iare_mcp_server.schedule_announcement(
+        announcement_text="Maintenance at 11 PM",
+        scheduled_at="2099-05-01 23:00",
+        target="pattern",
+        username_pattern="23951a",
+    )
+    assert sched["success"] is True
+    sid = sched["schedule_id"]
+    assert sched["scheduled_at_ist"] == "2099-05-01 23:00:00"
+
+    # 2. List pending
+    listed = await iare_mcp_server.list_scheduled_announcements(status="pending")
+    assert any(item["schedule_id"] == sid for item in listed)
+
+    # 3. Edit time, target, and text
+    edited = await iare_mcp_server.edit_scheduled_announcement(
+        schedule_id=sid,
+        announcement_text="Maintenance moved to 11:30 PM",
+        scheduled_at="2099-05-01 23:30",
+        target="admins",
+    )
+    assert edited["success"] is True
+    assert edited["announcement"]["scheduled_at"] == "2099-05-01 23:30:00"
+    assert edited["announcement"]["target"] == "admins"
+    assert edited["announcement"]["username_pattern"] is None
+
+    # 4. Cancel scheduled
+    cancelled = await iare_mcp_server.cancel_scheduled_announcement(sid)
+    assert cancelled["success"] is True
+    assert cancelled["status"] == "cancelled"
+
+    # 5. Post-update announcement set & status & clear
+    upd = await iare_mcp_server.set_update_announcement("Added scheduled announcements!", active=True)
+    assert upd["success"] is True
+    assert upd["active"] is True
+    await tdatabase.mark_update_announcement_seen(upd["update_id"], 12345)
+
+    status = await iare_mcp_server.get_update_announcement_status()
+    assert status["active"] is True
+    assert status["seen_count"] == 1
+
+    cleared = await iare_mcp_server.set_update_announcement(active=False)
+    assert cleared["success"] is True
+    assert cleared["active"] is False
+
+
+@pytest.mark.asyncio
 async def test_draft_announcement_reports_failed_delivery_accurately(monkeypatch):
     """Verify draft_announcement sets preview_sent_to_managers=False when Telegram returns non-200."""
     monkeypatch.setenv("BOT_TOKEN", "mock_bot_token_abc")

@@ -22,7 +22,7 @@ from bs4 import BeautifulSoup
 import json,uuid,os,pyqrcode,random,re,shlex
 from METHODS.portal_client import perform_async_login, async_fetch_page, async_logout_portal, invalidate_user_cache, get_soup, get_http_client
 from pytz import timezone
-from datetime import datetime
+from datetime import datetime, timedelta
 import io,shutil,logging
 
 
@@ -1553,12 +1553,21 @@ It seems that attendance records are not updating correctly after submitting.
     await tdatabase.store_reports(user_unique_id,username,user_report,chat_id,None,None,0,submitted_date=formatted_date)
     await pgdatabase.store_reports(user_unique_id,username,user_report,chat_id,None,None,False,submitted_date=formatted_date)
     forwarded_message = f"New User Report from @{username} (ID: {user_unique_id})\nDate (IST): {formatted_date}\n\n{user_report}"
-    all_admin_chat_ids = await managers_handler.fetch_admin_chat_ids()
-    all_maintainer_chat_ids = await managers_handler.fetch_maintainer_chat_ids()
-    if all_admin_chat_ids+all_maintainer_chat_ids:
-        for chat_id in all_admin_chat_ids+all_maintainer_chat_ids:
-            await bot.send_message(chat_id,text=forwarded_message)
-        await bot.send_message(chat_id,"Thank you for your report! Your message has been forwarded to the developer.")
+    all_admin_chat_ids = await managers_handler.fetch_admin_chat_ids() or []
+    all_maintainer_chat_ids = await managers_handler.fetch_maintainer_chat_ids() or []
+    recipient_ids = list(dict.fromkeys(all_admin_chat_ids + all_maintainer_chat_ids))
+    if recipient_ids:
+        sent_count = 0
+        for manager_chat_id in recipient_ids:
+            try:
+                await bot.send_message(manager_chat_id, text=forwarded_message)
+                sent_count += 1
+            except Exception as exc:
+                logging.warning("Could not forward report %s to manager %s: %s", user_unique_id, manager_chat_id, exc)
+        if sent_count > 0:
+            await bot.send_message(chat_id, "Thank you for your report! Your message has been forwarded to the developer.")
+        else:
+            await bot.send_message(chat_id, "Although an error occurred while forwarding, your request has been successfully stored in the database.")
     else:
         await bot.send_message(chat_id,"Although an error occurred while sending, your request has been successfully stored in the database.")
 async def reply_to_user(bot,message):
@@ -2077,6 +2086,138 @@ async def perform_sync_cie_tracker(bot):
         if not admin_chat_ids and not maintainer_chat_ids:
             print(f"Error storing cie_tracker data to local database : {e}")
 
+_ACTIVE_UPDATE_ANNOUNCEMENT = None
+_SEEN_UPDATE_CHAT_IDS = set()
+
+
+def parse_schedule_time_ist(raw_time: str) -> str:
+    """Parse an IST schedule timestamp into normalized 'YYYY-MM-DD HH:MM:SS' format.
+
+    Accepts 'YYYY-MM-DD HH:MM', 'YYYY-MM-DD HH:MM:SS', 'YYYY-MM-DDTHH:MM',
+    or 'HH:MM' (today in Asia/Kolkata, or tomorrow if HH:MM has already passed).
+    """
+    text = str(raw_time or "").strip()
+    if not text:
+        raise ValueError("Scheduled time cannot be empty.")
+
+    ist = timezone("Asia/Kolkata")
+    now_ist = datetime.now(ist)
+
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+
+    for time_fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            t_obj = datetime.strptime(text, time_fmt).time()
+            candidate = now_ist.replace(hour=t_obj.hour, minute=t_obj.minute, second=t_obj.second, microsecond=0)
+            if candidate <= now_ist:
+                candidate = candidate + timedelta(days=1)
+            return candidate.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+
+    raise ValueError("Invalid time format. Use 'YYYY-MM-DD HH:MM' or 'HH:MM' (IST).")
+
+
+async def refresh_active_update_cache():
+    """Refresh the in-memory active post-update announcement and seen set from SQLite."""
+    global _ACTIVE_UPDATE_ANNOUNCEMENT, _SEEN_UPDATE_CHAT_IDS
+    try:
+        active = await tdatabase.fetch_active_update_announcement()
+        if not active:
+            _ACTIVE_UPDATE_ANNOUNCEMENT = None
+            _SEEN_UPDATE_CHAT_IDS = set()
+            return None
+        if not _ACTIVE_UPDATE_ANNOUNCEMENT or _ACTIVE_UPDATE_ANNOUNCEMENT.get("update_id") != active["update_id"]:
+            _SEEN_UPDATE_CHAT_IDS = await tdatabase.fetch_seen_chat_ids(active["update_id"])
+        _ACTIVE_UPDATE_ANNOUNCEMENT = active
+        return active
+    except Exception as exc:
+        logging.debug("Could not refresh active update announcement cache: %s", exc)
+        return _ACTIVE_UPDATE_ANNOUNCEMENT
+
+
+async def maybe_send_update_announcement(bot, chat_id: int) -> bool:
+    """Deliver the active post-update announcement once to ``chat_id`` after bot usage."""
+    if not isinstance(chat_id, int) or chat_id <= 0:
+        return False
+
+    active = _ACTIVE_UPDATE_ANNOUNCEMENT
+    if active is None:
+        return False
+
+    update_id = active.get("update_id")
+    if not update_id or chat_id in _SEEN_UPDATE_CHAT_IDS:
+        return False
+
+    try:
+        if await tdatabase.has_seen_update_announcement(update_id, chat_id):
+            _SEEN_UPDATE_CHAT_IDS.add(chat_id)
+            return False
+
+        ui_mode = await user_settings.fetch_ui_bool(chat_id)
+        raw_text = active["announcement_text"]
+        if ui_mode and ui_mode[0] == 1:
+            formatted = f"**WHAT'S NEW**\n\n{raw_text}"
+        else:
+            formatted = f"```WHAT'S NEW\n{raw_text}\n```"
+
+        await bot.send_message(chat_id, formatted)
+        _SEEN_UPDATE_CHAT_IDS.add(chat_id)
+        await tdatabase.mark_update_announcement_seen(update_id, chat_id)
+        try:
+            await pgdatabase.mark_update_announcement_seen(update_id, chat_id)
+        except Exception:
+            pass
+        return True
+    except Exception as exc:
+        logging.debug("Could not deliver post-update announcement to %s: %s", chat_id, exc)
+        return False
+
+
+async def perform_sync_announcements(bot):
+    """Sync scheduled and post-update announcements from Postgres into local SQLite."""
+    try:
+        sched_rows = await pgdatabase.get_all_scheduled_announcements()
+        if sched_rows:
+            for row in sched_rows:
+                await tdatabase.store_scheduled_announcement(
+                    schedule_id=row[0],
+                    announcement_text=row[1],
+                    target=row[2],
+                    recipient_chat_id=row[3],
+                    username_pattern=row[4],
+                    scheduled_at=row[5],
+                    status=row[6],
+                    created_by=row[7],
+                    created_at=row[8],
+                    updated_at=row[9],
+                    sent_at=row[10],
+                    result_summary=row[11],
+                )
+        upd_rows = await pgdatabase.get_all_update_announcements()
+        if upd_rows:
+            for row in upd_rows:
+                await tdatabase.set_update_announcement(
+                    update_id=row[0],
+                    announcement_text=row[1],
+                    active=bool(row[2]),
+                    created_by=row[3],
+                    created_at=row[4],
+                )
+        seen_rows = await pgdatabase.get_update_announcement_seen_rows()
+        if seen_rows:
+            for row in seen_rows:
+                await tdatabase.mark_update_announcement_seen(row[0], row[1], seen_at=row[2])
+    except Exception as exc:
+        logging.debug("Skipping announcement sync from Postgres: %s", exc)
+    await refresh_active_update_cache()
+
+
 async def sync_databases(bot):
     """
     Run a one-way sync from Postgres into local SQLite for all categories.
@@ -2092,6 +2233,7 @@ async def sync_databases(bot):
     await perform_sync_cgpa_tracker(bot)
     await perform_sync_cie_tracker(bot)
     await perform_sync_reports(bot)
+    await perform_sync_announcements(bot)
 
 async def help_command(bot,message):
     """Show comprehensive, anti-forwarding protected interactive user guide."""

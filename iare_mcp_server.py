@@ -18,8 +18,8 @@ Architecture:
 import os
 import sys
 import time
+import uuid
 import html
-import fnmatch
 import asyncio
 import sqlite3
 import logging
@@ -352,31 +352,15 @@ async def get_user_profile_context(chat_id: int) -> Dict[str, Any]:
     }
 
 
-def _matches_username_pattern(username: Optional[str], patterns: List[str]) -> bool:
-    """Return True if username matches any case-insensitive prefix or wildcard pattern."""
-    if not username:
-        return False
-    uname = str(username).strip().lower()
-    if not uname:
-        return False
-    for pat in patterns:
-        if any(ch in pat for ch in ("*", "?", "[")):
-            if fnmatch.fnmatchcase(uname, pat):
-                return True
-        elif uname.startswith(pat):
-            return True
-    return False
-
-
 async def _get_pattern_recipient_chat_ids(username_pattern: str) -> List[int]:
     """Fetch unique chat IDs whose roll number/username matches comma-separated patterns (e.g. '23951a,23955a')."""
     patterns = [p.strip().lower() for p in str(username_pattern).split(",") if p.strip()]
     if not patterns:
         return []
 
-    matched_cids = set()
+    matched_cids = set(tdatabase.fetch_sqlite_pattern_chat_ids(username_pattern))
 
-    # 1. PostgreSQL user_credentials (authoritative persistent store)
+    # PostgreSQL user_credentials (authoritative persistent store)
     try:
         conn = await pgdatabase.connect_pg_database()
         try:
@@ -384,34 +368,12 @@ async def _get_pattern_recipient_chat_ids(username_pattern: str) -> List[int]:
             for row in rows or []:
                 cid = row["chat_id"] if isinstance(row, dict) or hasattr(row, "keys") else row[0]
                 uname = row["username"] if isinstance(row, dict) or hasattr(row, "keys") else row[1]
-                if cid and _matches_username_pattern(uname, patterns):
+                if cid and tdatabase.matches_username_pattern(uname, patterns):
                     matched_cids.add(int(cid))
         finally:
             await conn.close()
     except Exception as exc:
         logger.warning(f"Could not query pattern users from Postgres: {exc}")
-
-    # 2. Local SQLite credentials fallback
-    try:
-        with sqlite3.connect(tdatabase.CREDENTIALS_DATABASE) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT chat_id, username FROM credentials")
-            for cid, uname in cursor.fetchall():
-                if cid and _matches_username_pattern(uname, patterns):
-                    matched_cids.add(int(cid))
-    except Exception:
-        pass
-
-    # 3. Local SQLite active sessions fallback
-    try:
-        with sqlite3.connect(tdatabase.DATABASE_FILE) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT chat_id, user_id FROM sessions")
-            for cid, uname in cursor.fetchall():
-                if cid and _matches_username_pattern(uname, patterns):
-                    matched_cids.add(int(cid))
-    except Exception:
-        pass
 
     return sorted(matched_cids)
 
@@ -718,6 +680,224 @@ async def broadcast_announcement(
         "failed": failed,
         "duration_seconds": duration,
         "reason": reason
+    }
+
+
+@mcp.tool()
+async def schedule_announcement(
+    announcement_text: str,
+    scheduled_at: str,
+    target: str = "admins",
+    recipient_chat_id: Optional[int] = None,
+    username_pattern: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Schedules an announcement to be sent at a future IST time ('YYYY-MM-DD HH:MM' or 'HH:MM').
+    Supports target='admins', 'all', 'single' (with recipient_chat_id), or 'pattern' (with username_pattern).
+    """
+    if not announcement_text or not announcement_text.strip():
+        return {"success": False, "status": "invalid_input", "reason": "Announcement text cannot be empty."}
+    if target not in ("admins", "all", "single", "pattern"):
+        return {"success": False, "status": "invalid_input", "reason": f"Invalid target '{target}'."}
+
+    if recipient_chat_id is not None:
+        if int(recipient_chat_id) == 0:
+            return {"success": False, "status": "invalid_input", "reason": "recipient_chat_id must be non-zero."}
+        effective_target = "single"
+    elif target == "single":
+        return {"success": False, "status": "invalid_input", "reason": "recipient_chat_id is required when target='single'."}
+    elif username_pattern is not None and str(username_pattern).strip():
+        effective_target = "pattern"
+    elif target == "pattern":
+        return {"success": False, "status": "invalid_input", "reason": "username_pattern is required when target='pattern'."}
+    else:
+        effective_target = target
+
+    try:
+        normalized_time = tdatabase.parse_schedule_time_ist(scheduled_at)
+    except ValueError as err:
+        return {"success": False, "status": "invalid_input", "reason": str(err)}
+
+    schedule_id = f"ann_{uuid.uuid4().hex[:8]}"
+    clean_text = announcement_text.strip()
+    await tdatabase.store_scheduled_announcement(
+        schedule_id=schedule_id,
+        announcement_text=clean_text,
+        target=effective_target,
+        scheduled_at=normalized_time,
+        recipient_chat_id=recipient_chat_id,
+        username_pattern=username_pattern,
+        status="pending",
+    )
+    stored = await tdatabase.fetch_scheduled_announcement(schedule_id)
+    if stored:
+        try:
+            await pgdatabase.store_scheduled_announcement(**stored)
+        except Exception:
+            pass
+
+    return {
+        "success": True,
+        "schedule_id": schedule_id,
+        "scheduled_at_ist": normalized_time,
+        "target": effective_target,
+        "recipient_chat_id": recipient_chat_id,
+        "username_pattern": username_pattern,
+        "status": "pending",
+    }
+
+
+@mcp.tool()
+async def list_scheduled_announcements(status: str = "pending", limit: int = 20) -> List[Dict[str, Any]]:
+    """
+    Lists scheduled announcements filtered by status ('pending', 'sent', 'cancelled', 'failed', or 'all').
+    """
+    return await tdatabase.fetch_scheduled_announcements(status=status, limit=limit)
+
+
+@mcp.tool()
+async def edit_scheduled_announcement(
+    schedule_id: str,
+    announcement_text: Optional[str] = None,
+    scheduled_at: Optional[str] = None,
+    target: Optional[str] = None,
+    recipient_chat_id: Optional[int] = None,
+    username_pattern: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Edits a pending scheduled announcement's time, message text, and/or target.
+    Only announcements with status='pending' can be modified.
+    """
+    existing = await tdatabase.fetch_scheduled_announcement(schedule_id)
+    if not existing:
+        return {"success": False, "status": "not_found", "reason": f"Schedule ID '{schedule_id}' not found."}
+    if existing["status"] != "pending":
+        return {"success": False, "status": "not_editable", "reason": f"Cannot edit '{schedule_id}' (status={existing['status']})."}
+
+    updates: Dict[str, Any] = {}
+    if announcement_text is not None:
+        if not announcement_text.strip():
+            return {"success": False, "status": "invalid_input", "reason": "announcement_text cannot be empty."}
+        updates["announcement_text"] = announcement_text.strip()
+
+    if scheduled_at is not None:
+        try:
+            updates["scheduled_at"] = tdatabase.parse_schedule_time_ist(scheduled_at)
+        except ValueError as err:
+            return {"success": False, "status": "invalid_input", "reason": str(err)}
+
+    if target is not None:
+        if target not in ("admins", "all", "single", "pattern"):
+            return {"success": False, "status": "invalid_input", "reason": f"Invalid target '{target}'."}
+        if target == "single":
+            cid = recipient_chat_id if recipient_chat_id is not None else existing.get("recipient_chat_id")
+            if not cid:
+                return {"success": False, "status": "invalid_input", "reason": "recipient_chat_id is required for target='single'."}
+            updates["target"] = "single"
+            updates["recipient_chat_id"] = int(cid)
+            updates["username_pattern"] = None
+        elif target == "pattern":
+            pat = username_pattern if username_pattern is not None else existing.get("username_pattern")
+            if not pat or not str(pat).strip():
+                return {"success": False, "status": "invalid_input", "reason": "username_pattern is required for target='pattern'."}
+            updates["target"] = "pattern"
+            updates["username_pattern"] = str(pat).strip()
+            updates["recipient_chat_id"] = None
+        else:
+            updates["target"] = target
+            updates["recipient_chat_id"] = None
+            updates["username_pattern"] = None
+    else:
+        if recipient_chat_id is not None:
+            updates["target"] = "single"
+            updates["recipient_chat_id"] = int(recipient_chat_id)
+            updates["username_pattern"] = None
+        elif username_pattern is not None:
+            updates["target"] = "pattern"
+            updates["username_pattern"] = username_pattern.strip()
+            updates["recipient_chat_id"] = None
+
+    if not updates:
+        return {"success": False, "status": "no_changes", "reason": "Provide at least one field to edit."}
+
+    await tdatabase.update_scheduled_announcement(schedule_id, **updates)
+    updated = await tdatabase.fetch_scheduled_announcement(schedule_id)
+    if updated:
+        try:
+            await pgdatabase.store_scheduled_announcement(**updated)
+        except Exception:
+            pass
+
+    return {"success": True, "announcement": updated}
+
+
+@mcp.tool()
+async def cancel_scheduled_announcement(schedule_id: str) -> Dict[str, Any]:
+    """Cancels a pending scheduled announcement."""
+    existing = await tdatabase.fetch_scheduled_announcement(schedule_id)
+    if not existing:
+        return {"success": False, "status": "not_found", "reason": f"Schedule ID '{schedule_id}' not found."}
+    if existing["status"] != "pending":
+        return {"success": False, "status": "already_processed", "reason": f"'{schedule_id}' is already '{existing['status']}'."}
+
+    await tdatabase.update_scheduled_announcement(schedule_id, status="cancelled")
+    updated = await tdatabase.fetch_scheduled_announcement(schedule_id)
+    if updated:
+        try:
+            await pgdatabase.store_scheduled_announcement(**updated)
+        except Exception:
+            pass
+
+    return {"success": True, "schedule_id": schedule_id, "status": "cancelled"}
+
+
+@mcp.tool()
+async def set_update_announcement(announcement_text: Optional[str] = None, active: bool = True) -> Dict[str, Any]:
+    """
+    Sets or clears the active post-update announcement.
+    When active, each user receives this notice ONCE right after their next bot interaction
+    (respecting their Updated/Traditional UI setting) instead of blasting everyone at once.
+    """
+    if not active:
+        await tdatabase.deactivate_update_announcements()
+        try:
+            await pgdatabase.deactivate_update_announcements()
+        except Exception:
+            pass
+        return {"success": True, "active": False, "status": "cleared"}
+
+    if not announcement_text or not announcement_text.strip():
+        return {"success": False, "status": "invalid_input", "reason": "announcement_text is required when active=True."}
+
+    update_id = f"upd_{uuid.uuid4().hex[:8]}"
+    clean_text = announcement_text.strip()
+    await tdatabase.set_update_announcement(update_id, clean_text, active=True)
+    try:
+        await pgdatabase.set_update_announcement(update_id, clean_text, active=True)
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "active": True,
+        "update_id": update_id,
+        "announcement_text": clean_text,
+    }
+
+
+@mcp.tool()
+async def get_update_announcement_status() -> Dict[str, Any]:
+    """Returns the currently active post-update announcement and how many users have seen it."""
+    active = await tdatabase.fetch_active_update_announcement()
+    if not active:
+        return {"active": False, "update_id": None, "seen_count": 0}
+    seen_count = await tdatabase.count_update_announcement_seen(active["update_id"])
+    return {
+        "active": True,
+        "update_id": active["update_id"],
+        "announcement_text": active["announcement_text"],
+        "created_at": active["created_at"],
+        "seen_count": seen_count,
     }
 
 

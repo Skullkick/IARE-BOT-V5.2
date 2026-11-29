@@ -24,6 +24,7 @@ Notes
 
 import sqlite3, json
 import os
+import fnmatch
 from datetime import datetime, timedelta
 from pytz import timezone
 from METHODS.crypto_helper import encrypt_password, decrypt_password
@@ -52,6 +53,9 @@ async def create_all_tdatabase_tables():
     await create_lab_upload_table()
     await create_tables_credentials()
     await create_banned_users_table()
+    await create_scheduled_announcements_table()
+    await create_update_announcements_table()
+    await create_update_announcement_seen_table()
 async def create_user_sessions_tables():
     """
     Create the ``sessions`` table in ``user_sessions.db`` if missing.
@@ -1024,3 +1028,394 @@ async def pg_bool_to_sqlite_bool(pgbool):
     :return: 1 if truthy else 0.
     """
     return 1 if pgbool else 0
+
+
+_UNSET = object()
+
+
+def _now_ist_str() -> str:
+    return datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_schedule_time_ist(raw_time: str) -> str:
+    """Parse an IST schedule timestamp into normalized 'YYYY-MM-DD HH:MM:SS' format.
+
+    Accepts 'YYYY-MM-DD HH:MM', 'YYYY-MM-DD HH:MM:SS', 'YYYY-MM-DDTHH:MM',
+    or 'HH:MM' (today in Asia/Kolkata, or tomorrow if HH:MM has already passed).
+    """
+    text = str(raw_time or "").strip()
+    if not text:
+        raise ValueError("Scheduled time cannot be empty.")
+
+    ist = timezone("Asia/Kolkata")
+    now_ist = datetime.now(ist)
+
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+
+    for time_fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            t_obj = datetime.strptime(text, time_fmt).time()
+            candidate = now_ist.replace(hour=t_obj.hour, minute=t_obj.minute, second=t_obj.second, microsecond=0)
+            if candidate <= now_ist:
+                candidate = candidate + timedelta(days=1)
+            return candidate.strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+
+    raise ValueError("Invalid time format. Use 'YYYY-MM-DD HH:MM' or 'HH:MM' (IST).")
+
+
+def matches_username_pattern(username, patterns) -> bool:
+    """Return True if username matches any case-insensitive prefix or wildcard pattern."""
+    if not username:
+        return False
+    uname = str(username).strip().lower()
+    if not uname:
+        return False
+    for pat in patterns:
+        if any(ch in pat for ch in ("*", "?", "[")):
+            if fnmatch.fnmatchcase(uname, pat):
+                return True
+        elif uname.startswith(pat):
+            return True
+    return False
+
+
+def fetch_sqlite_pattern_chat_ids(username_pattern: str):
+    """Return set of chat_ids from SQLite credentials and sessions matching ``username_pattern``."""
+    patterns = [p.strip().lower() for p in str(username_pattern or "").split(",") if p.strip()]
+    if not patterns:
+        return set()
+    matched = set()
+    for db_file, sql in (
+        (CREDENTIALS_DATABASE, "SELECT chat_id, username FROM credentials"),
+        (DATABASE_FILE, "SELECT chat_id, user_id FROM sessions"),
+    ):
+        try:
+            with sqlite3.connect(db_file) as conn:
+                cursor = conn.cursor()
+                cursor.execute(sql)
+                for cid, uname in cursor.fetchall():
+                    if cid and matches_username_pattern(uname, patterns):
+                        matched.add(int(cid))
+        except Exception:
+            pass
+    return matched
+
+
+async def create_scheduled_announcements_table():
+    """Create ``scheduled_announcements`` table in ``reports.db`` if missing."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS scheduled_announcements (
+                schedule_id TEXT PRIMARY KEY,
+                announcement_text TEXT NOT NULL,
+                target TEXT NOT NULL,
+                recipient_chat_id INTEGER,
+                username_pattern TEXT,
+                scheduled_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_by INTEGER,
+                created_at TEXT,
+                updated_at TEXT,
+                sent_at TEXT,
+                result_summary TEXT
+            )
+        """)
+        conn.commit()
+
+
+async def create_update_announcements_table():
+    """Create ``update_announcements`` table in ``reports.db`` if missing."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS update_announcements (
+                update_id TEXT PRIMARY KEY,
+                announcement_text TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_by INTEGER,
+                created_at TEXT
+            )
+        """)
+        conn.commit()
+
+
+async def create_update_announcement_seen_table():
+    """Create ``update_announcement_seen`` table in ``reports.db`` if missing."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS update_announcement_seen (
+                update_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                seen_at TEXT,
+                PRIMARY KEY (update_id, chat_id)
+            )
+        """)
+        conn.commit()
+
+
+def _row_to_scheduled_dict(row) -> dict:
+    return {
+        "schedule_id": row[0],
+        "announcement_text": row[1],
+        "target": row[2],
+        "recipient_chat_id": row[3],
+        "username_pattern": row[4],
+        "scheduled_at": row[5],
+        "status": row[6],
+        "created_by": row[7],
+        "created_at": row[8],
+        "updated_at": row[9],
+        "sent_at": row[10],
+        "result_summary": row[11],
+    }
+
+
+async def store_scheduled_announcement(
+    schedule_id: str,
+    announcement_text: str,
+    target: str,
+    scheduled_at: str,
+    recipient_chat_id=None,
+    username_pattern=None,
+    status: str = "pending",
+    created_by=None,
+    created_at=None,
+    updated_at=None,
+    sent_at=None,
+    result_summary=None,
+):
+    """Insert or replace a scheduled announcement row in SQLite."""
+    now_str = _now_ist_str()
+    created_ts = created_at or now_str
+    updated_ts = updated_at or now_str
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT OR REPLACE INTO scheduled_announcements (
+                schedule_id, announcement_text, target, recipient_chat_id,
+                username_pattern, scheduled_at, status, created_by,
+                created_at, updated_at, sent_at, result_summary
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            schedule_id,
+            announcement_text,
+            target,
+            recipient_chat_id,
+            username_pattern,
+            scheduled_at,
+            status,
+            created_by,
+            created_ts,
+            updated_ts,
+            sent_at,
+            result_summary,
+        ))
+        conn.commit()
+
+
+async def fetch_scheduled_announcement(schedule_id: str):
+    """Fetch a single scheduled announcement dict by ``schedule_id``."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT schedule_id, announcement_text, target, recipient_chat_id,
+                   username_pattern, scheduled_at, status, created_by,
+                   created_at, updated_at, sent_at, result_summary
+            FROM scheduled_announcements
+            WHERE schedule_id = ?
+        """, (schedule_id,))
+        row = cursor.fetchone()
+        return _row_to_scheduled_dict(row) if row else None
+
+
+async def fetch_scheduled_announcements(status: str = None, limit: int = 50):
+    """Fetch scheduled announcements optionally filtered by status, ordered by scheduled_at."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        if status and status != "all":
+            cursor.execute("""
+                SELECT schedule_id, announcement_text, target, recipient_chat_id,
+                       username_pattern, scheduled_at, status, created_by,
+                       created_at, updated_at, sent_at, result_summary
+                FROM scheduled_announcements
+                WHERE status = ?
+                ORDER BY scheduled_at ASC
+                LIMIT ?
+            """, (status, limit))
+        else:
+            cursor.execute("""
+                SELECT schedule_id, announcement_text, target, recipient_chat_id,
+                       username_pattern, scheduled_at, status, created_by,
+                       created_at, updated_at, sent_at, result_summary
+                FROM scheduled_announcements
+                ORDER BY scheduled_at DESC
+                LIMIT ?
+            """, (limit,))
+        return [_row_to_scheduled_dict(row) for row in cursor.fetchall()]
+
+
+async def fetch_due_scheduled_announcements(now_ist: str = None):
+    """Return pending scheduled announcements whose ``scheduled_at <= now_ist``."""
+    cutoff = now_ist or _now_ist_str()
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT schedule_id, announcement_text, target, recipient_chat_id,
+                   username_pattern, scheduled_at, status, created_by,
+                   created_at, updated_at, sent_at, result_summary
+            FROM scheduled_announcements
+            WHERE status = 'pending' AND scheduled_at <= ?
+            ORDER BY scheduled_at ASC
+        """, (cutoff,))
+        return [_row_to_scheduled_dict(row) for row in cursor.fetchall()]
+
+
+async def update_scheduled_announcement(
+    schedule_id: str,
+    announcement_text=_UNSET,
+    scheduled_at=_UNSET,
+    target=_UNSET,
+    recipient_chat_id=_UNSET,
+    username_pattern=_UNSET,
+    status=_UNSET,
+    sent_at=_UNSET,
+    result_summary=_UNSET,
+) -> bool:
+    """Update provided fields on a scheduled announcement row."""
+    updates = []
+    params = []
+    field_map = [
+        ("announcement_text", announcement_text),
+        ("scheduled_at", scheduled_at),
+        ("target", target),
+        ("recipient_chat_id", recipient_chat_id),
+        ("username_pattern", username_pattern),
+        ("status", status),
+        ("sent_at", sent_at),
+        ("result_summary", result_summary),
+    ]
+    for col, val in field_map:
+        if val is not _UNSET:
+            updates.append(f"{col} = ?")
+            params.append(val)
+    if not updates:
+        return False
+    updates.append("updated_at = ?")
+    params.append(_now_ist_str())
+    params.append(schedule_id)
+
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"UPDATE scheduled_announcements SET {', '.join(updates)} WHERE schedule_id = ?",
+            params,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+async def set_update_announcement(
+    update_id: str,
+    announcement_text: str,
+    created_by=None,
+    created_at: str = None,
+    active: bool = True,
+):
+    """Store a post-update announcement (deactivating prior ones when active=True)."""
+    ts = created_at or _now_ist_str()
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        if active:
+            cursor.execute("UPDATE update_announcements SET is_active = 0 WHERE is_active = 1")
+        cursor.execute("""
+            INSERT OR REPLACE INTO update_announcements (
+                update_id, announcement_text, is_active, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?)
+        """, (update_id, announcement_text, 1 if active else 0, created_by, ts))
+        conn.commit()
+
+
+async def deactivate_update_announcements():
+    """Mark all post-update announcements inactive."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE update_announcements SET is_active = 0 WHERE is_active = 1")
+        conn.commit()
+
+
+async def fetch_active_update_announcement():
+    """Return the latest active post-update announcement dict, or None."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT update_id, announcement_text, is_active, created_by, created_at
+            FROM update_announcements
+            WHERE is_active = 1
+            ORDER BY created_at DESC
+            LIMIT 1
+        """)
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return {
+            "update_id": row[0],
+            "announcement_text": row[1],
+            "is_active": bool(row[2]),
+            "created_by": row[3],
+            "created_at": row[4],
+        }
+
+
+async def has_seen_update_announcement(update_id: str, chat_id: int) -> bool:
+    """Return True if ``chat_id`` already received ``update_id``."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT 1 FROM update_announcement_seen WHERE update_id = ? AND chat_id = ?",
+            (update_id, int(chat_id)),
+        )
+        return cursor.fetchone() is not None
+
+
+async def mark_update_announcement_seen(update_id: str, chat_id: int, seen_at: str = None):
+    """Record that ``chat_id`` has received ``update_id``."""
+    ts = seen_at or _now_ist_str()
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT OR IGNORE INTO update_announcement_seen (update_id, chat_id, seen_at)
+            VALUES (?, ?, ?)
+        """, (update_id, int(chat_id), ts))
+        conn.commit()
+
+
+async def count_update_announcement_seen(update_id: str) -> int:
+    """Return total users who have received ``update_id``."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM update_announcement_seen WHERE update_id = ?",
+            (update_id,),
+        )
+        row = cursor.fetchone()
+        return int(row[0]) if row else 0
+
+
+async def fetch_seen_chat_ids(update_id: str):
+    """Return a set of chat_ids that have already seen ``update_id``."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT chat_id FROM update_announcement_seen WHERE update_id = ?",
+            (update_id,),
+        )
+        return {int(row[0]) for row in cursor.fetchall()}

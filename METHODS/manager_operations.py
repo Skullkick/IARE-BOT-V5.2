@@ -15,7 +15,9 @@ by these docstrings.
 
 from DATABASE import tdatabase,pgdatabase,managers_handler,user_settings
 from Buttons import buttons,manager_buttons
-import re,json,psutil,logging
+import re,json,psutil,logging,uuid
+from datetime import datetime
+from pytz import timezone
 from METHODS.portal_client import async_fetch_page, async_logout_portal
 from METHODS import operations
 from bs4 import BeautifulSoup
@@ -1217,3 +1219,449 @@ async def start_daily_maintenance_loop(bot, interval_seconds: int = 3600):
             break
         except Exception as e:
             logging.error("Error in daily maintenance loop: %s", e)
+
+
+async def _is_authorized_for_announcements(chat_id: int) -> bool:
+    """Return True if ``chat_id`` is an admin or a maintainer with announcement access."""
+    admin_ids = await managers_handler.fetch_admin_chat_ids() or []
+    if chat_id in admin_ids:
+        return True
+    maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
+    if chat_id in maintainer_ids:
+        access_data = await managers_handler.get_access_data(chat_id)
+        return bool(access_data and len(access_data) > 1 and access_data[1] == 1)
+    return False
+
+
+def _parse_target_spec(raw_target: str):
+    """Parse target string into (target, recipient_chat_id, username_pattern)."""
+    val = str(raw_target or "").strip()
+    low = val.lower()
+    if low in ("admins", "all"):
+        return low, None, None
+    if low.startswith("pattern:"):
+        pattern = val.split(":", 1)[1].strip()
+        if not pattern:
+            raise ValueError("Pattern cannot be empty after 'pattern:'.")
+        return "pattern", None, pattern
+    if low.startswith("chat:"):
+        cid_raw = val.split(":", 1)[1].strip()
+        if not cid_raw.lstrip("-").isdigit():
+            raise ValueError("Chat ID after 'chat:' must be an integer.")
+        return "single", int(cid_raw), None
+    raise ValueError("Target must be 'all', 'admins', 'pattern:<prefix1,prefix2>', or 'chat:<chat_id>'.")
+
+
+async def _resolve_recipient_chat_ids(target: str = "admins", recipient_chat_id=None, username_pattern=None):
+    """Resolve unique recipient chat IDs for an announcement target."""
+    admin_ids = await managers_handler.fetch_admin_chat_ids() or []
+    maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
+    manager_ids = list(dict.fromkeys(admin_ids + maintainer_ids))
+
+    if target == "single" or recipient_chat_id is not None:
+        return [int(recipient_chat_id)] if recipient_chat_id else []
+    if target == "pattern" or (username_pattern and str(username_pattern).strip()):
+        patterns = [p.strip().lower() for p in str(username_pattern or "").split(",") if p.strip()]
+        matched = set(tdatabase.fetch_sqlite_pattern_chat_ids(username_pattern or ""))
+        try:
+            creds = await pgdatabase.get_all_credentials()
+            if creds:
+                for row in creds:
+                    cid, uname = row[0], row[1]
+                    if cid and tdatabase.matches_username_pattern(uname, patterns):
+                        matched.add(int(cid))
+        except Exception as exc:
+            logging.warning("Could not fetch pattern recipients from Postgres: %s", exc)
+        return sorted(matched)
+    if target == "all":
+        pg_cids = await pgdatabase.get_all_chat_ids() or []
+        return list(dict.fromkeys(list(pg_cids) + manager_ids))
+    return manager_ids
+
+
+async def dispatch_announcement(
+    bot,
+    announcement_text: str,
+    target: str = "admins",
+    recipient_chat_id=None,
+    username_pattern=None,
+):
+    """Dispatch an announcement using async worker pool, FloodWait backoff, and per-user UI mode."""
+    chat_ids = await _resolve_recipient_chat_ids(
+        target=target,
+        recipient_chat_id=recipient_chat_id,
+        username_pattern=username_pattern,
+    )
+    total_users = len(chat_ids)
+    if total_users == 0:
+        return {"total": 0, "successful": 0, "failed": 0}
+
+    msg_updated_ui = f"```ANNOUNCEMENT\n{announcement_text}\n```"
+    msg_traditional_ui = f"**ANNOUNCEMENT**\n\n{announcement_text}"
+
+    queue = Queue()
+    for cid in chat_ids:
+        await queue.put(cid)
+
+    successful = 0
+    failed = 0
+    workers = min(12, max(1, total_users))
+    delay = 0.25 if total_users > 20 else 0.05
+
+    async def worker():
+        nonlocal successful, failed
+        while True:
+            cid = await queue.get()
+            if cid is None:
+                queue.task_done()
+                break
+            try:
+                ui_mode = await user_settings.fetch_ui_bool(cid)
+                text = msg_traditional_ui if ui_mode and ui_mode[0] == 1 else msg_updated_ui
+                await bot.send_message(cid, text)
+                successful += 1
+                await sleep(delay)
+            except FloodWait as e:
+                await sleep(e.value)
+                await queue.put(cid)
+            except Exception:
+                failed += 1
+            finally:
+                queue.task_done()
+
+    tasks = [create_task(worker()) for _ in range(workers)]
+    await queue.join()
+    for _ in range(workers):
+        await queue.put(None)
+    await asyncio.gather(*tasks)
+
+    return {"total": total_users, "successful": successful, "failed": failed}
+
+
+async def _sync_schedule_to_pg(item: dict):
+    """Best-effort upsert of a scheduled announcement row to PostgreSQL."""
+    try:
+        await pgdatabase.store_scheduled_announcement(
+            schedule_id=item["schedule_id"],
+            announcement_text=item["announcement_text"],
+            target=item["target"],
+            scheduled_at=item["scheduled_at"],
+            recipient_chat_id=item.get("recipient_chat_id"),
+            username_pattern=item.get("username_pattern"),
+            status=item["status"],
+            created_by=item.get("created_by"),
+            created_at=item.get("created_at"),
+            updated_at=item.get("updated_at"),
+            sent_at=item.get("sent_at"),
+            result_summary=item.get("result_summary"),
+        )
+    except Exception as exc:
+        logging.debug("Postgres scheduled_announcement sync skipped: %s", exc)
+
+
+async def process_due_scheduled_announcements(bot) -> int:
+    """Process all pending scheduled announcements whose scheduled_at <= now (IST)."""
+    now_ist = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
+    due_items = await tdatabase.fetch_due_scheduled_announcements(now_ist)
+    processed = 0
+    for item in due_items:
+        sid = item["schedule_id"]
+        await tdatabase.update_scheduled_announcement(sid, status="sending")
+        try:
+            res = await dispatch_announcement(
+                bot,
+                item["announcement_text"],
+                target=item["target"],
+                recipient_chat_id=item.get("recipient_chat_id"),
+                username_pattern=item.get("username_pattern"),
+            )
+            sent_ts = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
+            summary = f"total={res['total']}, sent={res['successful']}, failed={res['failed']}"
+            await tdatabase.update_scheduled_announcement(
+                sid, status="sent", sent_at=sent_ts, result_summary=summary
+            )
+            updated_item = await tdatabase.fetch_scheduled_announcement(sid)
+            if updated_item:
+                await _sync_schedule_to_pg(updated_item)
+
+            notify_id = item.get("created_by")
+            if notify_id:
+                try:
+                    await bot.send_message(
+                        int(notify_id),
+                        f"✅ **Scheduled Announcement Sent** (`{sid}`)\n"
+                        f"• **Target:** `{item['target']}`\n"
+                        f"• **Summary:** {summary}",
+                    )
+                except Exception:
+                    pass
+            processed += 1
+        except Exception as exc:
+            logging.error("Failed scheduled announcement %s: %s", sid, exc)
+            await tdatabase.update_scheduled_announcement(
+                sid, status="failed", result_summary=str(exc)
+            )
+            updated_item = await tdatabase.fetch_scheduled_announcement(sid)
+            if updated_item:
+                await _sync_schedule_to_pg(updated_item)
+    return processed
+
+
+async def start_scheduled_announcements_loop(bot, interval_seconds: int = 30):
+    """Background loop checking for due scheduled announcements and refreshing post-update cache."""
+    logging.info("Starting scheduled announcements loop (interval: %ds)...", interval_seconds)
+    while True:
+        try:
+            await operations.refresh_active_update_cache()
+            await process_due_scheduled_announcements(bot)
+            await asyncio.sleep(interval_seconds)
+        except asyncio.CancelledError:
+            logging.info("Scheduled announcements loop cancelled.")
+            break
+        except Exception as exc:
+            logging.error("Error in scheduled announcements loop: %s", exc)
+            await asyncio.sleep(interval_seconds)
+
+
+async def schedule_announcement_command(bot, message):
+    """Handle /schedule_announce <YYYY-MM-DD HH:MM|HH:MM> | <target> | <text>."""
+    chat_id = message.chat.id
+    if not await _is_authorized_for_announcements(chat_id):
+        return
+
+    raw_body = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else ""
+    parts = [p.strip() for p in raw_body.split("|", 2)]
+    if len(parts) != 3 or not all(parts):
+        await bot.send_message(
+            chat_id,
+            "**Usage:**\n"
+            "`/schedule_announce <YYYY-MM-DD HH:MM or HH:MM> | <target> | <message>`\n\n"
+            "**Targets:** `all`, `admins`, `pattern:23951a,23955a`, `chat:<id>`\n"
+            "**Example:**\n"
+            "`/schedule_announce 2026-11-30 09:00 | pattern:23951a | Lab submission closes at 5 PM`",
+        )
+        return
+
+    try:
+        scheduled_at = tdatabase.parse_schedule_time_ist(parts[0])
+        target, rec_cid, pattern = _parse_target_spec(parts[1])
+    except ValueError as err:
+        await bot.send_message(chat_id, f"❌ {err}")
+        return
+
+    sid = f"ann_{uuid.uuid4().hex[:8]}"
+    await tdatabase.store_scheduled_announcement(
+        schedule_id=sid,
+        announcement_text=parts[2],
+        target=target,
+        scheduled_at=scheduled_at,
+        recipient_chat_id=rec_cid,
+        username_pattern=pattern,
+        status="pending",
+        created_by=chat_id,
+    )
+    item = await tdatabase.fetch_scheduled_announcement(sid)
+    if item:
+        await _sync_schedule_to_pg(item)
+
+    await bot.send_message(
+        chat_id,
+        f"⏰ **Announcement Scheduled**\n"
+        f"• **ID:** `{sid}`\n"
+        f"• **Send At (IST):** `{scheduled_at}`\n"
+        f"• **Target:** `{parts[1]}`\n"
+        f"• **Edit:** `/edit_scheduled {sid} | time=... | target=... | text=...`\n"
+        f"• **Cancel:** `/cancel_scheduled {sid}`",
+    )
+
+
+async def list_scheduled_announcements_command(bot, message):
+    """Handle /scheduled_list [pending|sent|cancelled|all]."""
+    chat_id = message.chat.id
+    if not await _is_authorized_for_announcements(chat_id):
+        return
+
+    tokens = message.text.split()
+    status_filter = tokens[1].strip().lower() if len(tokens) > 1 else "pending"
+    if status_filter not in ("pending", "sent", "cancelled", "failed", "all"):
+        status_filter = "pending"
+
+    items = await tdatabase.fetch_scheduled_announcements(status=status_filter, limit=20)
+    if not items:
+        await bot.send_message(chat_id, f"No `{status_filter}` scheduled announcements found.")
+        return
+
+    lines = [f"📅 **Scheduled Announcements ({status_filter})**", ""]
+    for item in items:
+        target_desc = item["target"]
+        if item["username_pattern"]:
+            target_desc = f"pattern:{item['username_pattern']}"
+        elif item["recipient_chat_id"]:
+            target_desc = f"chat:{item['recipient_chat_id']}"
+        preview = item["announcement_text"].replace("\n", " ")[:60]
+        lines.append(
+            f"• `{item['schedule_id']}` | `{item['scheduled_at']}` IST | `{target_desc}` | **{item['status']}**\n"
+            f"  _{preview}_"
+        )
+    await bot.send_message(chat_id, "\n".join(lines))
+
+
+async def edit_scheduled_announcement_command(bot, message):
+    """Handle /edit_scheduled <schedule_id> | time=... | target=... | text=..."""
+    chat_id = message.chat.id
+    if not await _is_authorized_for_announcements(chat_id):
+        return
+
+    raw_body = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else ""
+    parts = [p.strip() for p in raw_body.split("|") if p.strip()]
+    if len(parts) < 2:
+        await bot.send_message(
+            chat_id,
+            "**Usage:**\n"
+            "`/edit_scheduled <schedule_id> | time=2026-11-30 10:30 | target=all | text=Updated text`\n"
+            "Provide at least one of `time=`, `target=`, or `text=`.",
+        )
+        return
+
+    sid = parts[0]
+    existing = await tdatabase.fetch_scheduled_announcement(sid)
+    if not existing:
+        await bot.send_message(chat_id, f"❌ Scheduled announcement `{sid}` not found.")
+        return
+    if existing["status"] != "pending":
+        await bot.send_message(chat_id, f"❌ Cannot edit `{sid}` because its status is `{existing['status']}`.")
+        return
+
+    kwargs = {}
+    try:
+        for seg in parts[1:]:
+            if "=" not in seg:
+                raise ValueError(f"Expected key=value in '{seg}'.")
+            key, val = [x.strip() for x in seg.split("=", 1)]
+            key = key.lower()
+            if key == "time":
+                kwargs["scheduled_at"] = tdatabase.parse_schedule_time_ist(val)
+            elif key == "text":
+                if not val:
+                    raise ValueError("Announcement text cannot be empty.")
+                kwargs["announcement_text"] = val
+            elif key == "target":
+                tgt, rec_cid, pattern = _parse_target_spec(val)
+                kwargs["target"] = tgt
+                kwargs["recipient_chat_id"] = rec_cid
+                kwargs["username_pattern"] = pattern
+            else:
+                raise ValueError(f"Unknown field '{key}'. Use time=, target=, or text=.")
+    except ValueError as err:
+        await bot.send_message(chat_id, f"❌ {err}")
+        return
+
+    if not kwargs:
+        await bot.send_message(chat_id, "❌ No changes specified.")
+        return
+
+    await tdatabase.update_scheduled_announcement(sid, **kwargs)
+    updated = await tdatabase.fetch_scheduled_announcement(sid)
+    if updated:
+        await _sync_schedule_to_pg(updated)
+
+    await bot.send_message(
+        chat_id,
+        f"✏️ **Updated Scheduled Announcement** (`{sid}`)\n"
+        f"• **Send At (IST):** `{updated['scheduled_at']}`\n"
+        f"• **Target:** `{updated['target']}`\n"
+        f"• **Text:** {updated['announcement_text'][:120]}",
+    )
+
+
+async def cancel_scheduled_announcement_command(bot, message):
+    """Handle /cancel_scheduled <schedule_id>."""
+    chat_id = message.chat.id
+    if not await _is_authorized_for_announcements(chat_id):
+        return
+
+    tokens = message.text.split()
+    if len(tokens) < 2:
+        await bot.send_message(chat_id, "**Usage:** `/cancel_scheduled <schedule_id>`")
+        return
+
+    sid = tokens[1].strip()
+    existing = await tdatabase.fetch_scheduled_announcement(sid)
+    if not existing:
+        await bot.send_message(chat_id, f"❌ Scheduled announcement `{sid}` not found.")
+        return
+    if existing["status"] != "pending":
+        await bot.send_message(chat_id, f"❌ `{sid}` is already `{existing['status']}`.")
+        return
+
+    await tdatabase.update_scheduled_announcement(sid, status="cancelled")
+    updated = await tdatabase.fetch_scheduled_announcement(sid)
+    if updated:
+        await _sync_schedule_to_pg(updated)
+    await bot.send_message(chat_id, f"🚫 Cancelled scheduled announcement `{sid}`.")
+
+
+async def set_update_announcement_command(bot, message):
+    """Handle /update_announce <message> — delivered once per user after their next bot interaction."""
+    chat_id = message.chat.id
+    if not await _is_authorized_for_announcements(chat_id):
+        return
+
+    raw_text = message.text.split(None, 1)[1].strip() if len(message.text.split(None, 1)) > 1 else ""
+    if not raw_text:
+        await bot.send_message(
+            chat_id,
+            "**Usage:** `/update_announce <message>`\n"
+            "Sets an active post-update notice shown **once** to each user the next time they use the bot (no mass push).",
+        )
+        return
+
+    uid = f"upd_{uuid.uuid4().hex[:8]}"
+    await tdatabase.set_update_announcement(uid, raw_text, created_by=chat_id, active=True)
+    try:
+        await pgdatabase.set_update_announcement(uid, raw_text, created_by=chat_id, active=True)
+    except Exception:
+        pass
+    await operations.refresh_active_update_cache()
+    await bot.send_message(
+        chat_id,
+        f"🆕 **Post-Update Announcement Activated** (`{uid}`)\n\n"
+        f"Users will receive this once after their next bot action.\n"
+        f"Use `/update_announce_status` to check reach or `/update_announce_clear` to stop it.",
+    )
+
+
+async def update_announcement_status_command(bot, message):
+    """Handle /update_announce_status."""
+    chat_id = message.chat.id
+    if not await _is_authorized_for_announcements(chat_id):
+        return
+
+    active = await tdatabase.fetch_active_update_announcement()
+    if not active:
+        await bot.send_message(chat_id, "No active post-update announcement.")
+        return
+
+    seen_count = await tdatabase.count_update_announcement_seen(active["update_id"])
+    await bot.send_message(
+        chat_id,
+        f"📢 **Active Post-Update Announcement** (`{active['update_id']}`)\n"
+        f"• **Created (IST):** `{active['created_at']}`\n"
+        f"• **Delivered on-use to:** {seen_count} user(s)\n\n"
+        f"**Message:**\n{active['announcement_text']}",
+    )
+
+
+async def clear_update_announcement_command(bot, message):
+    """Handle /update_announce_clear."""
+    chat_id = message.chat.id
+    if not await _is_authorized_for_announcements(chat_id):
+        return
+
+    await tdatabase.deactivate_update_announcements()
+    try:
+        await pgdatabase.deactivate_update_announcements()
+    except Exception:
+        pass
+    await operations.refresh_active_update_cache()
+    await bot.send_message(chat_id, "✅ Cleared the active post-update announcement.")

@@ -197,6 +197,9 @@ async def create_all_pgdatabase_tables():
     await create_indexes_table()
     await create_cgpa_tracker_table()
     await create_cie_tracker_table()
+    await create_scheduled_announcements_table()
+    await create_update_announcements_table()
+    await create_update_announcement_seen_table()
 
 async def create_user_credentials_table():
     """Create the ``user_credentials`` table if it does not exist.
@@ -1425,4 +1428,238 @@ async def clear_index_values_database():
     
     finally:
         # Close the database connection
+        await connection.close()
+
+
+async def create_scheduled_announcements_table():
+    """Create ``scheduled_announcements`` table in PostgreSQL if missing."""
+    connection = await connect_pg_database()
+    try:
+        await connection.execute("""
+            CREATE TABLE IF NOT EXISTS scheduled_announcements (
+                schedule_id TEXT PRIMARY KEY,
+                announcement_text TEXT NOT NULL,
+                target TEXT NOT NULL,
+                recipient_chat_id BIGINT,
+                username_pattern TEXT,
+                scheduled_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_by BIGINT,
+                created_at TEXT,
+                updated_at TEXT,
+                sent_at TEXT,
+                result_summary TEXT
+            )
+        """)
+        return True
+    except Exception as e:
+        logger.error("Error creating scheduled_announcements table: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def create_update_announcements_table():
+    """Create ``update_announcements`` table in PostgreSQL if missing."""
+    connection = await connect_pg_database()
+    try:
+        await connection.execute("""
+            CREATE TABLE IF NOT EXISTS update_announcements (
+                update_id TEXT PRIMARY KEY,
+                announcement_text TEXT NOT NULL,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_by BIGINT,
+                created_at TEXT
+            )
+        """)
+        return True
+    except Exception as e:
+        logger.error("Error creating update_announcements table: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def create_update_announcement_seen_table():
+    """Create ``update_announcement_seen`` table in PostgreSQL if missing."""
+    connection = await connect_pg_database()
+    try:
+        await connection.execute("""
+            CREATE TABLE IF NOT EXISTS update_announcement_seen (
+                update_id TEXT NOT NULL,
+                chat_id BIGINT NOT NULL,
+                seen_at TEXT,
+                PRIMARY KEY (update_id, chat_id)
+            )
+        """)
+        return True
+    except Exception as e:
+        logger.error("Error creating update_announcement_seen table: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def store_scheduled_announcement(
+    schedule_id: str,
+    announcement_text: str,
+    target: str,
+    scheduled_at: str,
+    recipient_chat_id: Optional[int] = None,
+    username_pattern: Optional[str] = None,
+    status: str = "pending",
+    created_by: Optional[int] = None,
+    created_at: Optional[str] = None,
+    updated_at: Optional[str] = None,
+    sent_at: Optional[str] = None,
+    result_summary: Optional[str] = None,
+):
+    """Upsert a scheduled announcement record in PostgreSQL."""
+    connection = await connect_pg_database()
+    try:
+        await connection.execute("""
+            INSERT INTO scheduled_announcements (
+                schedule_id, announcement_text, target, recipient_chat_id,
+                username_pattern, scheduled_at, status, created_by,
+                created_at, updated_at, sent_at, result_summary
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (schedule_id) DO UPDATE SET
+                announcement_text = EXCLUDED.announcement_text,
+                target = EXCLUDED.target,
+                recipient_chat_id = EXCLUDED.recipient_chat_id,
+                username_pattern = EXCLUDED.username_pattern,
+                scheduled_at = EXCLUDED.scheduled_at,
+                status = EXCLUDED.status,
+                updated_at = EXCLUDED.updated_at,
+                sent_at = EXCLUDED.sent_at,
+                result_summary = EXCLUDED.result_summary
+        """,
+            schedule_id,
+            announcement_text,
+            target,
+            int(recipient_chat_id) if recipient_chat_id is not None else None,
+            username_pattern,
+            scheduled_at,
+            status,
+            int(created_by) if created_by is not None else None,
+            created_at,
+            updated_at,
+            sent_at,
+            result_summary,
+        )
+        return True
+    except Exception as e:
+        logger.warning("Error storing scheduled_announcement in Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def get_all_scheduled_announcements():
+    """Fetch all scheduled announcements from PostgreSQL for startup sync."""
+    connection = await connect_pg_database()
+    try:
+        rows = await connection.fetch("""
+            SELECT schedule_id, announcement_text, target, recipient_chat_id,
+                   username_pattern, scheduled_at, status, created_by,
+                   created_at, updated_at, sent_at, result_summary
+            FROM scheduled_announcements
+        """)
+        return rows
+    except Exception as e:
+        logger.warning("Error fetching scheduled_announcements from Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def set_update_announcement(
+    update_id: str,
+    announcement_text: str,
+    created_by: Optional[int] = None,
+    created_at: Optional[str] = None,
+    active: bool = True,
+):
+    """Store a post-update announcement in PostgreSQL."""
+    connection = await connect_pg_database()
+    try:
+        async with connection.transaction():
+            if active:
+                await connection.execute("UPDATE update_announcements SET is_active = FALSE WHERE is_active = TRUE")
+            await connection.execute("""
+                INSERT INTO update_announcements (
+                    update_id, announcement_text, is_active, created_by, created_at
+                ) VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (update_id) DO UPDATE SET
+                    announcement_text = EXCLUDED.announcement_text,
+                    is_active = EXCLUDED.is_active
+            """,
+                update_id,
+                announcement_text,
+                bool(active),
+                int(created_by) if created_by is not None else None,
+                created_at,
+            )
+        return True
+    except Exception as e:
+        logger.warning("Error storing update_announcement in Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def deactivate_update_announcements():
+    """Deactivate all post-update announcements in PostgreSQL."""
+    connection = await connect_pg_database()
+    try:
+        await connection.execute("UPDATE update_announcements SET is_active = FALSE WHERE is_active = TRUE")
+        return True
+    except Exception as e:
+        logger.warning("Error deactivating update_announcements in Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def get_all_update_announcements():
+    """Fetch all post-update announcements from PostgreSQL for startup sync."""
+    connection = await connect_pg_database()
+    try:
+        return await connection.fetch("""
+            SELECT update_id, announcement_text, is_active, created_by, created_at
+            FROM update_announcements
+        """)
+    except Exception as e:
+        logger.warning("Error fetching update_announcements from Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def mark_update_announcement_seen(update_id: str, chat_id: int, seen_at: Optional[str] = None):
+    """Record in PostgreSQL that ``chat_id`` saw ``update_id``."""
+    connection = await connect_pg_database()
+    try:
+        await connection.execute("""
+            INSERT INTO update_announcement_seen (update_id, chat_id, seen_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (update_id, chat_id) DO NOTHING
+        """, update_id, int(chat_id), seen_at)
+        return True
+    except Exception as e:
+        logger.warning("Error marking update_announcement_seen in Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def get_update_announcement_seen_rows():
+    """Fetch all seen rows from PostgreSQL for startup sync."""
+    connection = await connect_pg_database()
+    try:
+        return await connection.fetch("SELECT update_id, chat_id, seen_at FROM update_announcement_seen")
+    except Exception as e:
+        logger.warning("Error fetching update_announcement_seen from Postgres: %s", e)
+        return False
+    finally:
         await connection.close()

@@ -62,6 +62,7 @@ async def _start(bot,message):
     """
     try:
         await operations.get_random_greeting(bot, message)
+        await operations.maybe_send_update_announcement(bot, message.chat.id)
     except Exception as e:
         logging.error("Error in 'start' command: %s", e)
 
@@ -77,6 +78,7 @@ async def _login(bot,message):
     """
     try:
         await operations.login(bot, message)
+        await operations.maybe_send_update_announcement(bot, message.chat.id)
     except Exception as e:
         logging.error("Error in 'login' command: %s", e)
 @bot.on_message(filters.command(commands=['logout']))
@@ -84,6 +86,7 @@ async def _logout(bot,message):
     """Handle /logout command to clear current session."""
     try:
         await operations.logout(bot, message)
+        await operations.maybe_send_update_announcement(bot, message.chat.id)
     except Exception as e:
         logging.error("Error in 'logout' command: %s", e)
 
@@ -92,6 +95,7 @@ async def _report(bot,message):
     """Handle /report command to submit a report/request."""
     try:
         await operations.report(bot, message)
+        await operations.maybe_send_update_announcement(bot, message.chat.id)
     except Exception as e:
         logging.error("Error in 'report' command: %s", e)
 @bot.on_message(filters.command(commands=['help', 'guide']))
@@ -99,6 +103,7 @@ async def _help(bot,message):
     """Handle /help and /guide commands to show interactive protected user guide."""
     try:
         await operations.help_command(bot, message)
+        await operations.maybe_send_update_announcement(bot, message.chat.id)
     except Exception as e:
         logging.error("Error in 'help' command: %s", e)
 @bot.on_message(filters.command(commands="settings"))
@@ -113,6 +118,7 @@ async def settings_buttons(bot,message):
         if await user_settings.fetch_user_settings(chat_id) is None:
             await user_settings.set_user_default_settings(chat_id)
         await buttons.start_user_settings(bot, message)
+        await operations.maybe_send_update_announcement(bot, chat_id)
     except Exception as e:
         logging.error("Error in 'settings' command: %s", e)
 
@@ -185,6 +191,62 @@ async def _announce(bot,message):
         await manager_operations.announcement_to_all_users(bot, message)
     except Exception as e:
         logging.error("Error in 'announce' command: %s", e)
+
+@bot.on_message(filters.command(commands=['schedule_announce']))
+async def _schedule_announce(bot, message):
+    """Handle /schedule_announce command to schedule an announcement at a future IST time."""
+    try:
+        await manager_operations.schedule_announcement_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'schedule_announce' command: %s", e)
+
+@bot.on_message(filters.command(commands=['scheduled_list']))
+async def _scheduled_list(bot, message):
+    """Handle /scheduled_list command to view scheduled announcements."""
+    try:
+        await manager_operations.list_scheduled_announcements_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'scheduled_list' command: %s", e)
+
+@bot.on_message(filters.command(commands=['edit_scheduled']))
+async def _edit_scheduled(bot, message):
+    """Handle /edit_scheduled command to update a pending scheduled announcement."""
+    try:
+        await manager_operations.edit_scheduled_announcement_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'edit_scheduled' command: %s", e)
+
+@bot.on_message(filters.command(commands=['cancel_scheduled']))
+async def _cancel_scheduled(bot, message):
+    """Handle /cancel_scheduled command to cancel a pending scheduled announcement."""
+    try:
+        await manager_operations.cancel_scheduled_announcement_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'cancel_scheduled' command: %s", e)
+
+@bot.on_message(filters.command(commands=['update_announce']))
+async def _update_announce(bot, message):
+    """Handle /update_announce command to set a post-update on-use announcement."""
+    try:
+        await manager_operations.set_update_announcement_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'update_announce' command: %s", e)
+
+@bot.on_message(filters.command(commands=['update_announce_status']))
+async def _update_announce_status(bot, message):
+    """Handle /update_announce_status command to inspect post-update reach."""
+    try:
+        await manager_operations.update_announcement_status_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'update_announce_status' command: %s", e)
+
+@bot.on_message(filters.command(commands=['update_announce_clear']))
+async def _update_announce_clear(bot, message):
+    """Handle /update_announce_clear command to deactivate the post-update announcement."""
+    try:
+        await manager_operations.clear_update_announcement_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'update_announce_clear' command: %s", e)
 
 @bot.on_message(filters.command(commands=['lusers']))
 async def _users_list(bot,message):
@@ -349,6 +411,10 @@ async def _callback_function(bot,callback_query):
             await manager_buttons.manager_callback_function(bot, callback_query)
         else:
             await buttons.callback_function(bot, callback_query)
+            msg = getattr(callback_query, "message", None)
+            chat = getattr(msg, "chat", None)
+            if chat and isinstance(getattr(chat, "id", None), int):
+                await operations.maybe_send_update_announcement(bot, chat.id)
     except Exception as e:
         logging.error("Error in '_callback_function': %s", e)
 
@@ -475,6 +541,7 @@ async def main(bot):
         if cleaned_labs > 0:
             logging.info("Startup sweep: purged %d abandoned lab upload draft(s) (>24h).", cleaned_labs)
         asyncio.create_task(manager_operations.start_daily_maintenance_loop(bot, interval_seconds=3600))
+        asyncio.create_task(manager_operations.start_scheduled_announcements_loop(bot, interval_seconds=30))
 
         print("\n" + "=" * 60)
         print(">>> IARE BOT is now ONLINE and ready to receive messages! <<<")
