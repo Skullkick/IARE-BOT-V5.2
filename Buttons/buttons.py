@@ -1328,20 +1328,24 @@ BIOMETRIC
 
     elif callback_query.data == "payment_details":
         _message = callback_query.message
-        PAYMENT_DETAILS_TEXT = f"{await operations.payment_details(bot,_message)}"
+        PAYMENT_DETAILS_TEXT = await operations.payment_details(bot,_message)
+        if not PAYMENT_DETAILS_TEXT:
+            return
         BACK_TO_STUDENT_INFO =InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton("Back",callback_data="student_info")]
             ]
         )
         await callback_query.edit_message_text(
-            PAYMENT_DETAILS_TEXT,
+            f"{PAYMENT_DETAILS_TEXT}",
             reply_markup = BACK_TO_STUDENT_INFO
         )
     elif callback_query.data == "user_gpa":
         _message = callback_query.message
         chat_id = _message.chat.id
         USER_GPA_TEXT = await operations.gpa(bot,_message)
+        if not USER_GPA_TEXT:
+            return
         BACK_TO_STUDENT_INFO =InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton("Back",callback_data="student_info")]
@@ -1355,6 +1359,8 @@ BIOMETRIC
         _message = callback_query.message
         chat_id = _message.chat.id
         USER_PROIFLE_TEXT = await operations.profile_details(bot,_message)
+        if not USER_PROIFLE_TEXT:
+            return
         BACK_TO_STUDENT_INFO =InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton("Back",callback_data="student_info")]
