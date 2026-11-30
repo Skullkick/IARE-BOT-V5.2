@@ -387,6 +387,24 @@ async def silent_logout_user_if_logged_out(bot,chat_id):
     if not session_data or 'cookies' not in session_data:
         return
 
+async def _ensure_session_data(bot, message, chat_id, ui_mode):
+    """Return active session_data for chat_id, attempting auto-login if missing."""
+    session_data = await tdatabase.load_user_session(chat_id)
+    if not session_data:
+        auto_login_status = await auto_login_by_database(bot, message, chat_id)
+        chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
+        if auto_login_status is False and chat_id_in_local_database is False:
+            if ui_mode[0] == 0:
+                await bot.send_message(chat_id, text=login_message_updated_ui)
+            elif ui_mode[0] == 1:
+                await bot.send_message(chat_id, text=login_message_traditional_ui)
+            return None
+        session_data = await tdatabase.load_user_session(chat_id)
+        if not session_data:
+            return None
+    return session_data
+
+
 async def attendance(bot,message):
     """Fetch and display per-subject attendance with overall average.
 
@@ -404,18 +422,9 @@ async def attendance(bot,message):
     if ui_mode is None:
         await user_settings.set_user_default_settings(chat_id)
         ui_mode = (0,) 
-    session_data = await tdatabase.load_user_session(chat_id)
+    session_data = await _ensure_session_data(bot, message, chat_id, ui_mode)
     if not session_data:
-        auto_login_status = await auto_login_by_database(bot,message,chat_id)
-        chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)#check Chat id in the database
-        if auto_login_status is False and chat_id_in_local_database is False:
-            # Login message if no user found in database based on chat_id
-            if ui_mode[0] == 0:
-                await bot.send_message(chat_id,text=login_message_updated_ui)
-            elif ui_mode[0] == 1:
-                await bot.send_message(chat_id,text=login_message_traditional_ui)
-            return
-    session_data = await tdatabase.load_user_session(chat_id)
+        return
 
     # Access the attendance page and retrieve the content
     attendance_url = 'https://samvidha.iare.ac.in/home?action=stud_att_STD'
@@ -518,19 +527,9 @@ async def biometric(bot, message):
     if ui_mode is None:
         await user_settings.set_user_default_settings(chat_id)
         ui_mode = (0,)
-    session_data = await tdatabase.load_user_session(chat_id)
+    session_data = await _ensure_session_data(bot, message, chat_id, ui_mode)
     if not session_data:
-        auto_login_status = await auto_login_by_database(bot,message,chat_id)
-        chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)#check Chat id in the database
-        if auto_login_status is False and chat_id_in_local_database is False:
-            # LOGIN MESSAGE
-            if ui_mode[0] == 0:
-                await bot.send_message(chat_id,text=login_message_updated_ui)
-            elif ui_mode[0] == 1:
-                await bot.send_message(chat_id,text=login_message_traditional_ui)
-            return
-
-    session_data = await tdatabase.load_user_session(chat_id)
+        return
 
     biometric_url = 'https://samvidha.iare.ac.in/home?action=std_bio'
     cookies = session_data.get('cookies', {})
@@ -764,24 +763,14 @@ async def bunk(bot,message):
     recover to threshold.
     """
     chat_id = message.chat.id
-    session_data = await tdatabase.load_user_session(chat_id)
     ui_mode = await user_settings.fetch_ui_bool(chat_id)
     if ui_mode is None:
         await user_settings.set_user_default_settings(chat_id)
         ui_mode = (0,)
     # chat_id_in_pgdatabase = await pgdatabase.check_chat_id_in_pgb(chat_id)
+    session_data = await _ensure_session_data(bot, message, chat_id, ui_mode)
     if not session_data:
-        auto_login_status = await auto_login_by_database(bot,message,chat_id)
-        chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)#check Chat id in the database
-        if auto_login_status is False and chat_id_in_local_database is False:
-            # LOGIN MESSAGE
-            if ui_mode[0] == 0:
-                await bot.send_message(chat_id,text=login_message_updated_ui)
-            elif ui_mode[0] == 1:
-                await bot.send_message(chat_id,text=login_message_traditional_ui)
-            return
-
-    session_data = await tdatabase.load_user_session(chat_id)
+        return
 
     attendance_url = 'https://samvidha.iare.ac.in/home?action=stud_att_STD'
     cookies = session_data.get('cookies', {})
@@ -929,22 +918,14 @@ async def check_pat_student(bot,message):
 async def pat_attendance(bot,message):
     """Display PAT attendance per course and overall average."""
     chat_id = message.chat.id
-    session_data = await tdatabase.load_user_session(chat_id)
     ui_mode = await user_settings.fetch_ui_bool(chat_id)
     if ui_mode is None:
         await user_settings.set_user_default_settings(chat_id)
         ui_mode = (0,)
     # chat_id_in_pgdatabase = await pgdatabase.check_chat_id_in_pgb(chat_id) Use this if you want to check in cloud database
+    session_data = await _ensure_session_data(bot, message, chat_id, ui_mode)
     if not session_data:
-        auto_login_by_database_status = await auto_login_by_database(bot,message,chat_id)
-        chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
-        if auto_login_by_database_status is False and chat_id_in_local_database is False:
-            if ui_mode[0] == 0:
-                await bot.send_message(chat_id,text=login_message_updated_ui)
-            elif ui_mode[0] == 1:
-                await bot.send_message(chat_id,text=login_message_traditional_ui)
-            return
-    session_data = await tdatabase.load_user_session(chat_id)
+        return
     pat_attendance_url = "https://samvidha.iare.ac.in/home?action=Attendance_std"
     cookies = session_data.get('cookies', {})
     pat_attendance_response_text = await async_fetch_page(pat_attendance_url, cookies, chat_id=chat_id, cache_action="pat_attendance")
@@ -1028,22 +1009,14 @@ async def pat_attendance(bot,message):
 async def gpa(bot,message):
     """Return a formatted message with SGPA by semester and overall CGPA."""
     chat_id = message.chat.id
-    session_data = await tdatabase.load_user_session(chat_id)
     ui_mode = await user_settings.fetch_ui_bool(chat_id)
     if ui_mode is None:
         await user_settings.set_user_default_settings(chat_id)
         ui_mode = (0,)
     # chat_id_in_pgdatabase = await pgdatabase.check_chat_id_in_pgb(chat_id) Use this if you want to check in cloud database
+    session_data = await _ensure_session_data(bot, message, chat_id, ui_mode)
     if not session_data:
-        auto_login_by_database_status = await auto_login_by_database(bot,message,chat_id)
-        chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
-        if auto_login_by_database_status is False and chat_id_in_local_database is False:
-            if ui_mode[0] == 0:
-                await bot.send_message(chat_id,text=login_message_updated_ui)
-            elif ui_mode[0] == 1:
-                await bot.send_message(chat_id,text=login_message_traditional_ui)
-            return
-    session_data = await tdatabase.load_user_session(chat_id)
+        return
     gpa_url = "https://samvidha.iare.ac.in/home?action=credit_register"
     cookies = session_data.get('cookies', {})
     gpa_response_text = await async_fetch_page(gpa_url, cookies, chat_id=chat_id, cache_action="gpa")
