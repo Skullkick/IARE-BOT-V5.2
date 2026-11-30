@@ -67,8 +67,15 @@ async def fetch_available_labs(bot,message,_retry:bool=True):
         select_element = soup.find('select', id='ddlsub_code')
         
         if not select_element:
+            page_title = soup.title.get_text(strip=True) if soup.title else "N/A"
+            page_snippet = soup.get_text(" ", strip=True)[:200]
+            logger.warning(
+                "Missing ddlsub_code in fetch_available_labs for chat_id %s (title=%r, snippet=%r)",
+                chat_id,
+                page_title,
+                page_snippet,
+            )
             await bot.send_message(chat_id, "Error retrieving the available lab data.")
-            print("Failed to find the <select> element with id 'ddlsub_code'")
             raise Exception("Failed to find the <select> element with id 'ddlsub_code'.")
         
         # Step 4: Extract lab details from <option> elements

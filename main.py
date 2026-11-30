@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from pyrogram import Client, filters, errors
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, MessageNotModified
 from DATABASE import tdatabase, pgdatabase, user_settings, managers_handler
 from METHODS import labs_handler, operations, manager_operations, lab_operations, pdf_compressor
 from Buttons import buttons, manager_buttons
@@ -406,17 +406,25 @@ async def _callback_function(bot,callback_query):
     to general user buttons.
     """
     try:
+        msg = getattr(callback_query, "message", None)
+        chat = getattr(msg, "chat", None)
+        if msg is None or chat is None or getattr(chat, "id", None) is None:
+            try:
+                await callback_query.answer("This menu is no longer active. Please send /start.", show_alert=False)
+            except Exception:
+                pass
+            return
+
         cb_data = getattr(callback_query, "data", None) or ""
         if "manager" in cb_data:
             await manager_buttons.manager_callback_function(bot, callback_query)
         else:
             await buttons.callback_function(bot, callback_query)
-            msg = getattr(callback_query, "message", None)
-            chat = getattr(msg, "chat", None)
-            if chat and isinstance(getattr(chat, "id", None), int):
-                await operations.maybe_send_update_announcement(bot, chat.id)
+            await operations.maybe_send_update_announcement(bot, chat.id)
+    except MessageNotModified:
+        pass
     except Exception as e:
-        logging.error("Error in '_callback_function': %s", e)
+        logging.error("Error in '_callback_function': %s", e, exc_info=True)
 
 _MCP_PROCESS = None
 
