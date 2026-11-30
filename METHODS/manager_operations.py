@@ -1203,7 +1203,8 @@ async def start_daily_maintenance_loop(bot, interval_seconds: int = 3600):
                 logging.info("Janitor sweep: cleared %d abandoned lab upload draft(s) (>24h).", cleaned_labs)
 
             # 2. Check and rotate bot_errors.log if > 10MB
-            log_path = "bot_errors.log"
+            data_dir = os.environ.get("DATA_DIR", "").strip() or "."
+            log_path = os.path.join(data_dir, "bot_errors.log")
             if os.path.exists(log_path):
                 try:
                     if os.path.getsize(log_path) > 10 * 1024 * 1024:
@@ -1386,13 +1387,22 @@ async def process_due_scheduled_announcements(bot) -> int:
 
             notify_id = item.get("created_by")
             if notify_id:
+                notify_ids = [int(notify_id)]
+            elif item["target"] != "admins":
+                notify_ids = list(await managers_handler.fetch_admin_chat_ids() or [])
+            else:
+                notify_ids = []
+
+            for nid in notify_ids:
                 try:
                     sent_msg = await operations.format_for_user_ui(
-                        int(notify_id),
+                        nid,
                         "SCHEDULED ANNOUNCEMENT SENT",
-                        f"ID: {sid}\nTarget: {item['target']}\nSummary: {summary}",
+                        f"ID: {sid}\nTarget: {item['target']}"
+                        + (f" ({item['username_pattern']})" if item.get("username_pattern") else "")
+                        + f"\nSummary: {summary}",
                     )
-                    await bot.send_message(int(notify_id), sent_msg)
+                    await bot.send_message(nid, sent_msg)
                 except Exception:
                     pass
             processed += 1
@@ -1408,12 +1418,13 @@ async def process_due_scheduled_announcements(bot) -> int:
 
 
 async def start_scheduled_announcements_loop(bot, interval_seconds: int = 30):
-    """Background loop checking for due scheduled announcements and refreshing post-update cache."""
+    """Background loop checking for due scheduled announcements, daily fix digest, and post-update cache."""
     logging.info("Starting scheduled announcements loop (interval: %ds)...", interval_seconds)
     while True:
         try:
             await operations.refresh_active_update_cache()
             await process_due_scheduled_announcements(bot)
+            await process_daily_fix_digest(bot)
             await asyncio.sleep(interval_seconds)
         except asyncio.CancelledError:
             logging.info("Scheduled announcements loop cancelled.")
@@ -1670,6 +1681,182 @@ async def update_announcement_status_command(bot, message):
         f"Delivered on-use to: {seen_count} user(s)\n\nMessage:\n{active['announcement_text']}",
     )
     await bot.send_message(chat_id, status_msg)
+
+
+_PENDING_FIX_SUGGESTIONS: dict = {}
+
+
+async def handle_pending_fix_suggestion(bot, message) -> bool:
+    """Capture an admin's text suggestion for a high-severity issue and trigger autofix."""
+    chat_id = message.chat.id
+    issue_id = _PENDING_FIX_SUGGESTIONS.pop(chat_id, None)
+    if not issue_id:
+        return False
+
+    suggestion = (getattr(message, "text", None) or "").strip()
+    if not suggestion:
+        return False
+
+    existing = await pgdatabase.fetch_tracked_issue(issue_id) or await tdatabase.fetch_tracked_issue(issue_id)
+    title = existing["title"] if existing else issue_id
+    await tdatabase.upsert_tracked_issue(
+        issue_id,
+        title,
+        severity=(existing.get("severity") if existing else "high"),
+        status="approved",
+        admin_suggestion=suggestion,
+    )
+    try:
+        await pgdatabase.upsert_tracked_issue(
+            issue_id,
+            title,
+            severity=(existing.get("severity") if existing else "high"),
+            status="approved",
+            admin_suggestion=suggestion,
+            now_ist=datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S"),
+        )
+    except Exception:
+        pass
+
+    user = getattr(message, "from_user", None)
+    who = f"@{user.username}" if user and getattr(user, "username", None) else str(chat_id)
+    await trigger_autofix(
+        bot,
+        chat_id,
+        requested_by=who,
+        reason=f"Approved issue {issue_id} ({title}) with admin suggestion: {suggestion}",
+    )
+    return True
+
+
+async def handle_issue_approval_callback(bot, callback_query):
+    """Handle Approve Auto-Fix / Fix Myself / Suggest Fix inline callbacks (Admins only)."""
+    chat_id = callback_query.message.chat.id
+    admin_chat_ids = await managers_handler.fetch_admin_chat_ids()
+    if chat_id not in admin_chat_ids:
+        return
+
+    data = callback_query.data or ""
+    action, _, issue_id = data.partition(":")
+    if not issue_id:
+        return
+
+    existing = await pgdatabase.fetch_tracked_issue(issue_id) or await tdatabase.fetch_tracked_issue(issue_id)
+    title = existing["title"] if existing else issue_id
+    proposed = existing.get("proposed_fix") if existing else ""
+    now_ist = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
+    user = getattr(callback_query, "from_user", None)
+    who = f"@{user.username}" if user and getattr(user, "username", None) else str(chat_id)
+
+    if action == "manager_approve_fix":
+        await tdatabase.upsert_tracked_issue(issue_id, title, severity="high", status="approved")
+        try:
+            await pgdatabase.upsert_tracked_issue(issue_id, title, severity="high", status="approved", now_ist=now_ist)
+        except Exception:
+            pass
+        edited = await operations.format_for_user_ui(
+            chat_id,
+            "FIX APPROVED",
+            f"Issue: {issue_id}\n{title}\nApproved by {who}. Queuing Emergency Auto-Fix...",
+        )
+        try:
+            await callback_query.edit_message_text(edited)
+        except Exception:
+            pass
+        await trigger_autofix(
+            bot,
+            chat_id,
+            requested_by=who,
+            reason=f"Approved high-severity fix for {issue_id}: {title}. Plan: {proposed}",
+        )
+    elif action == "manager_manual_fix":
+        await tdatabase.upsert_tracked_issue(issue_id, title, severity="high", status="manual")
+        try:
+            await pgdatabase.upsert_tracked_issue(issue_id, title, severity="high", status="manual", now_ist=now_ist)
+        except Exception:
+            pass
+        edited = await operations.format_for_user_ui(
+            chat_id,
+            "MANUAL FIX SELECTED",
+            f"Issue: {issue_id}\n{title}\nMarked as manual — automation will not auto-fix this.",
+        )
+        try:
+            await callback_query.edit_message_text(edited)
+        except Exception:
+            pass
+    elif action == "manager_suggest_fix":
+        _PENDING_FIX_SUGGESTIONS[chat_id] = issue_id
+        prompt_msg = await operations.format_for_user_ui(
+            chat_id,
+            "SUGGEST FIX",
+            f"Issue: {issue_id}\n{title}\n\nSend your suggestion/instructions as your next message and I will pass it to the auto-fix agent.",
+        )
+        await bot.send_message(chat_id, prompt_msg)
+
+
+async def issues_command(bot, message):
+    """Handle /issues command (Admins only) to view tracked open, awaiting_approval, and fixed issues."""
+    chat_id = message.chat.id
+    admin_chat_ids = await managers_handler.fetch_admin_chat_ids()
+    if chat_id not in admin_chat_ids:
+        return
+
+    items = await pgdatabase.list_tracked_issues(status="all", limit=20)
+    if not items:
+        items = await tdatabase.list_tracked_issues(status="all", limit=20)
+
+    if not items:
+        empty_msg = await operations.format_for_user_ui(chat_id, "ISSUE TRACKER", "No tracked issues recorded yet.")
+        await bot.send_message(chat_id, empty_msg)
+        return
+
+    lines = []
+    for it in items:
+        commit_part = f" | commit: {it['commit_hash']}" if it.get("commit_hash") else ""
+        lines.append(f"[{it['status'].upper()} | {it['severity']}] {it['issue_id']} - {it['title']}{commit_part}")
+
+    msg = await operations.format_for_user_ui(chat_id, "ISSUE TRACKER (LATEST 20)", "\n".join(lines))
+    await bot.send_message(chat_id, msg)
+
+
+async def process_daily_fix_digest(bot, now_dt=None) -> bool:
+    """At/after 21:00 IST, send a daily digest of silent/completed fixes to admins & maintainers only."""
+    now = now_dt or datetime.now(timezone("Asia/Kolkata"))
+    if now.hour < 21:
+        return False
+
+    today_str = now.strftime("%Y-%m-%d")
+    last_date = await pgdatabase.get_bot_metadata("last_digest_date") or await tdatabase.get_bot_metadata("last_digest_date")
+    if last_date == today_str:
+        return False
+
+    undigested = await pgdatabase.fetch_undigested_fixed_issues()
+    if not undigested:
+        undigested = await tdatabase.fetch_undigested_fixed_issues()
+
+    if not undigested:
+        return False
+
+    lines = [
+        "[FOR ADMINS & MAINTAINERS ONLY]",
+        f"Daily Auto-Fix & Issue Summary ({today_str}):",
+        "",
+    ]
+    for idx, it in enumerate(undigested, start=1):
+        c_hash = f" ({it['commit_hash']})" if it.get("commit_hash") else ""
+        lines.append(f"{idx}. [{it.get('severity', 'medium').upper()}] {it['title']}{c_hash}")
+        if it.get("proposed_fix"):
+            lines.append(f"   - {it['proposed_fix']}")
+
+    digest_body = "\n".join(lines)
+    await dispatch_announcement(bot, digest_body, target="admins")
+
+    ids = [it["issue_id"] for it in undigested]
+    await tdatabase.mark_issues_digested(ids)
+    await pgdatabase.mark_issues_digested(ids)
+    await tdatabase.set_bot_metadata("last_digest_date", today_str)
+    await pgdatabase.set_bot_metadata("last_digest_date", today_str, updated_at=now.strftime("%Y-%m-%d %H:%M:%S"))
+    return True
 
 
 async def trigger_autofix(bot, chat_id: int, requested_by: str = "Admin", reason: str = "Manual emergency autofix"):

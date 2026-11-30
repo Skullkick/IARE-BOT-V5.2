@@ -56,6 +56,7 @@ async def create_all_tdatabase_tables():
     await create_scheduled_announcements_table()
     await create_update_announcements_table()
     await create_update_announcement_seen_table()
+    await create_issue_tracker_tables()
 async def create_user_sessions_tables():
     """
     Create the ``sessions`` table in ``user_sessions.db`` if missing.
@@ -1419,3 +1420,178 @@ async def fetch_seen_chat_ids(update_id: str):
             (update_id,),
         )
         return {int(row[0]) for row in cursor.fetchall()}
+
+
+async def create_issue_tracker_tables():
+    """Create ``issue_tracker`` and ``bot_metadata`` tables in ``reports.db`` if missing."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS issue_tracker (
+                issue_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                error_signature TEXT,
+                severity TEXT NOT NULL DEFAULT 'medium',
+                status TEXT NOT NULL DEFAULT 'open',
+                proposed_fix TEXT,
+                admin_suggestion TEXT,
+                commit_hash TEXT,
+                included_in_digest INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT,
+                fixed_at TEXT,
+                updated_at TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS bot_metadata (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT,
+                updated_at TEXT
+            )
+        """)
+        conn.commit()
+
+
+def _row_to_issue_dict(row):
+    if not row:
+        return None
+    return {
+        "issue_id": row[0],
+        "title": row[1],
+        "error_signature": row[2],
+        "severity": row[3],
+        "status": row[4],
+        "proposed_fix": row[5],
+        "admin_suggestion": row[6],
+        "commit_hash": row[7],
+        "included_in_digest": bool(row[8]),
+        "created_at": row[9],
+        "fixed_at": row[10],
+        "updated_at": row[11],
+    }
+
+
+async def upsert_tracked_issue(
+    issue_id: str,
+    title: str,
+    error_signature: str = None,
+    severity: str = "medium",
+    status: str = "open",
+    proposed_fix: str = None,
+    admin_suggestion: str = None,
+    commit_hash: str = None,
+):
+    """Insert or update a tracked issue in SQLite ``issue_tracker``."""
+    ts = _now_ist_str()
+    fixed_at = ts if status == "fixed" else None
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO issue_tracker (
+                issue_id, title, error_signature, severity, status,
+                proposed_fix, admin_suggestion, commit_hash,
+                included_in_digest, created_at, fixed_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            ON CONFLICT(issue_id) DO UPDATE SET
+                title = COALESCE(excluded.title, issue_tracker.title),
+                error_signature = COALESCE(excluded.error_signature, issue_tracker.error_signature),
+                severity = COALESCE(excluded.severity, issue_tracker.severity),
+                status = excluded.status,
+                proposed_fix = COALESCE(excluded.proposed_fix, issue_tracker.proposed_fix),
+                admin_suggestion = COALESCE(excluded.admin_suggestion, issue_tracker.admin_suggestion),
+                commit_hash = COALESCE(excluded.commit_hash, issue_tracker.commit_hash),
+                fixed_at = COALESCE(excluded.fixed_at, issue_tracker.fixed_at),
+                updated_at = excluded.updated_at
+        """, (issue_id, title, error_signature, severity, status, proposed_fix, admin_suggestion, commit_hash, ts, fixed_at, ts))
+        conn.commit()
+    return await fetch_tracked_issue(issue_id)
+
+
+async def fetch_tracked_issue(issue_id: str):
+    """Fetch a single tracked issue from SQLite."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT issue_id, title, error_signature, severity, status,
+                   proposed_fix, admin_suggestion, commit_hash,
+                   included_in_digest, created_at, fixed_at, updated_at
+            FROM issue_tracker WHERE issue_id = ?
+        """, (issue_id,))
+        return _row_to_issue_dict(cursor.fetchone())
+
+
+async def list_tracked_issues(status: str = None, limit: int = 50):
+    """List tracked issues from SQLite."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        if status and status != "all":
+            cursor.execute("""
+                SELECT issue_id, title, error_signature, severity, status,
+                       proposed_fix, admin_suggestion, commit_hash,
+                       included_in_digest, created_at, fixed_at, updated_at
+                FROM issue_tracker WHERE status = ?
+                ORDER BY updated_at DESC LIMIT ?
+            """, (status, int(limit)))
+        else:
+            cursor.execute("""
+                SELECT issue_id, title, error_signature, severity, status,
+                       proposed_fix, admin_suggestion, commit_hash,
+                       included_in_digest, created_at, fixed_at, updated_at
+                FROM issue_tracker
+                ORDER BY updated_at DESC LIMIT ?
+            """, (int(limit),))
+        return [_row_to_issue_dict(r) for r in cursor.fetchall()]
+
+
+async def fetch_undigested_fixed_issues():
+    """Return fixed issues in SQLite not yet included in the 9 PM daily digest."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT issue_id, title, error_signature, severity, status,
+                   proposed_fix, admin_suggestion, commit_hash,
+                   included_in_digest, created_at, fixed_at, updated_at
+            FROM issue_tracker
+            WHERE status = 'fixed' AND included_in_digest = 0
+            ORDER BY fixed_at ASC
+        """)
+        return [_row_to_issue_dict(r) for r in cursor.fetchall()]
+
+
+async def mark_issues_digested(issue_ids):
+    """Mark tracked issues as included_in_digest = 1 in SQLite."""
+    if not issue_ids:
+        return
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        placeholders = ",".join("?" for _ in issue_ids)
+        cursor.execute(
+            f"UPDATE issue_tracker SET included_in_digest = 1 WHERE issue_id IN ({placeholders})",
+            list(issue_ids),
+        )
+        conn.commit()
+
+
+async def get_bot_metadata(meta_key: str):
+    """Read a metadata value from SQLite ``bot_metadata``."""
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT meta_value FROM bot_metadata WHERE meta_key = ?", (meta_key,))
+        row = cursor.fetchone()
+        return row[0] if row else None
+
+
+async def set_bot_metadata(meta_key: str, meta_value: str):
+    """Persist a metadata key-value pair in SQLite ``bot_metadata``."""
+    ts = _now_ist_str()
+    with sqlite3.connect(REPORTS_DATABASE_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO bot_metadata (meta_key, meta_value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(meta_key) DO UPDATE SET
+                meta_value = excluded.meta_value,
+                updated_at = excluded.updated_at
+        """, (meta_key, str(meta_value), ts))
+        conn.commit()

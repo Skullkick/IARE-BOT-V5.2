@@ -1733,6 +1733,8 @@ Hope Tracker helped you to track the latest CIE marks
             CIE_STOP_TRACKER_TEXT,
             reply_markup = CIE_STOPPED_TRACKER_BUTTON
         )
+    elif callback_query.data.startswith(("manager_approve_fix:", "manager_manual_fix:", "manager_suggest_fix:")):
+        await manager_operations.handle_issue_approval_callback(bot, callback_query)
     elif callback_query.data == "manager_autofix":
         chat_id = callback_query.message.chat.id
         user = getattr(callback_query, "from_user", None)

@@ -308,11 +308,17 @@ async def auto_login_by_database(bot,message,chat_id):
         if session_data:
             await tdatabase.store_user_session(chat_id, json.dumps(session_data), username)  # Implement store_user_session function
             await tdatabase.store_username(username)
-            await bot.send_message(chat_id,text="Login successful!")
+            try:
+                await bot.send_message(chat_id,text="Login successful!")
+            except Exception:
+                pass
             return True
         else:
             if await tdatabase.check_chat_id_in_database(chat_id) is True:
-                await bot.send_message(chat_id,text="Unable to login using saved credentials, please try updating your password")
+                try:
+                    await bot.send_message(chat_id,text="Unable to login using saved credentials, please try updating your password")
+                except Exception:
+                    pass
             return False
     else:
         return False
@@ -1316,34 +1322,27 @@ Error : {e}
         elif ui_mode[0] == 1:
             return f"**PAYMENT DETAILS**\n\nError : {e}"
  
-async def get_sem_count(bot,chat_id):
+async def get_sem_count(bot,chat_id,_retry: bool = True):
     """Determine how many semesters are present in the CIE page tables."""
-    session_data = await tdatabase.load_user_session(chat_id)
     ui_mode = await user_settings.fetch_ui_bool(chat_id)
     if ui_mode is None:
         await user_settings.set_user_default_settings(chat_id)
         ui_mode = (0,)
-    # chat_id_in_pgdatabase = await pgdatabase.check_chat_id_in_pgb(chat_id) Use this if you want to check in cloud database
+    session_data = await _ensure_session_data(bot, "", chat_id, ui_mode)
     if not session_data:
-        auto_login_by_database_status = await auto_login_by_database(bot,"",chat_id)
-        chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
-        if auto_login_by_database_status is False and chat_id_in_local_database is False:
-            if ui_mode[0] == 0:
-                await bot.send_message(chat_id,text=login_message_updated_ui)
-            elif ui_mode[0] == 1:
-                await bot.send_message(chat_id,text=login_message_traditional_ui)
-            return
-    session_data = await tdatabase.load_user_session(chat_id)
+        return None
     cie_marks_url = "https://samvidha.iare.ac.in/home?action=cie_marks_ug"
-    cie_marks_html = await async_fetch_page(cie_marks_url, session_data.get('cookies') if session_data else None)
+    cie_marks_html = await async_fetch_page(cie_marks_url, session_data.get('cookies', {}))
+    if not cie_marks_html:
+        return None
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in cie_marks_html:
-        if chat_id_in_local_database:
+        if chat_id_in_local_database and _retry:
             await silent_logout_user_if_logged_out(bot,chat_id)
-            return await get_sem_count(bot,chat_id)
+            return await get_sem_count(bot,chat_id,_retry=False)
         else:
             await logout_user_if_logged_out(bot,chat_id)
-        return
+        return None
     try:
         soup = BeautifulSoup(cie_marks_html, 'html.parser')
         # Find all tables and reverse the list to get the semesters in ascending order i.e semester 1 to 8 
@@ -1738,8 +1737,9 @@ async def get_logs(bot, chat_id):
         await bot.send_message(chat_id, "Access denied. You don't have permission to use this command.")
         return
     
-    log_file_name = "bot_errors.log"
-    temp_log_file_name = "temp_bot_errors.log"
+    data_dir = os.environ.get("DATA_DIR", "").strip() or "."
+    log_file_name = os.path.join(data_dir, "bot_errors.log")
+    temp_log_file_name = os.path.join(data_dir, "temp_bot_errors.log")
     
     if log_file_name in os.listdir():
         try:
@@ -2240,6 +2240,31 @@ async def sync_databases(bot):
     await perform_sync_cie_tracker(bot)
     await perform_sync_reports(bot)
     await perform_sync_announcements(bot)
+    await perform_sync_issue_tracker(bot)
+
+
+async def perform_sync_issue_tracker(bot=None):
+    """Sync tracked issues and digest metadata from PostgreSQL to SQLite at startup."""
+    try:
+        rows = await pgdatabase.list_tracked_issues(status="all", limit=200)
+        for item in rows or []:
+            await tdatabase.upsert_tracked_issue(
+                item["issue_id"],
+                item["title"],
+                error_signature=item.get("error_signature"),
+                severity=item.get("severity") or "medium",
+                status=item.get("status") or "open",
+                proposed_fix=item.get("proposed_fix"),
+                admin_suggestion=item.get("admin_suggestion"),
+                commit_hash=item.get("commit_hash"),
+            )
+            if item.get("included_in_digest"):
+                await tdatabase.mark_issues_digested([item["issue_id"]])
+        pg_digest = await pgdatabase.get_bot_metadata("last_digest_date")
+        if pg_digest:
+            await tdatabase.set_bot_metadata("last_digest_date", pg_digest)
+    except Exception as exc:
+        logging.warning("Error syncing issue_tracker from PostgreSQL: %s", exc)
 
 async def help_command(bot,message):
     """Show comprehensive, anti-forwarding protected interactive user guide."""

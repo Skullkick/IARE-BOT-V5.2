@@ -42,11 +42,15 @@ bot = Client(
     api_hash=API_HASH
 )
 
+DATA_DIR = os.environ.get("DATA_DIR", "").strip() or "."
+os.makedirs(DATA_DIR, exist_ok=True)
+ERRORS_LOG_PATH = os.path.join(DATA_DIR, "bot_errors.log")
+
 logging.basicConfig(
     level=logging.ERROR,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler("bot_errors.log"),
+        logging.FileHandler(ERRORS_LOG_PATH),
         logging.StreamHandler()
     ]
 )
@@ -256,6 +260,14 @@ async def _autofix(bot, message):
     except Exception as e:
         logging.error("Error in 'autofix' command: %s", e)
 
+@bot.on_message(filters.command(commands=['issues']))
+async def _issues(bot, message):
+    """Handle /issues command to inspect tracked issues (Admins only)."""
+    try:
+        await manager_operations.issues_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'issues' command: %s", e)
+
 @bot.on_message(filters.command(commands=['lusers']))
 async def _users_list(bot,message):
     """Handle /lusers command to list logged-in users for this chat."""
@@ -399,9 +411,11 @@ async def _download_pdf(bot,message):
 
 @bot.on_message(filters.private & ~filters.service)
 async def _get_title_from_user(bot,message):
-    """Handle private text messages to capture PDF titles from users."""
+    """Handle private text messages to capture PDF titles from users or admin fix suggestions."""
     try:
         if message.text:
+            if await manager_operations.handle_pending_fix_suggestion(bot, message):
+                return
             await labs_handler.get_title_from_user(bot, message)
     except Exception as e:
         logging.error("Error in '_get_title_from_user' function: %s", e)

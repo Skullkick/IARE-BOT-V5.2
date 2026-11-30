@@ -200,6 +200,7 @@ async def create_all_pgdatabase_tables():
     await create_scheduled_announcements_table()
     await create_update_announcements_table()
     await create_update_announcement_seen_table()
+    await create_issue_tracker_tables()
 
 async def create_user_credentials_table():
     """Create the ``user_credentials`` table if it does not exist.
@@ -1660,6 +1661,184 @@ async def get_update_announcement_seen_rows():
         return await connection.fetch("SELECT update_id, chat_id, seen_at FROM update_announcement_seen")
     except Exception as e:
         logger.warning("Error fetching update_announcement_seen from Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def create_issue_tracker_tables():
+    """Create ``issue_tracker`` and ``bot_metadata`` tables in PostgreSQL if missing."""
+    connection = await connect_pg_database()
+    try:
+        await connection.execute("""
+            CREATE TABLE IF NOT EXISTS issue_tracker (
+                issue_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                error_signature TEXT,
+                severity TEXT NOT NULL DEFAULT 'medium',
+                status TEXT NOT NULL DEFAULT 'open',
+                proposed_fix TEXT,
+                admin_suggestion TEXT,
+                commit_hash TEXT,
+                included_in_digest BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TEXT,
+                fixed_at TEXT,
+                updated_at TEXT
+            )
+        """)
+        await connection.execute("""
+            CREATE TABLE IF NOT EXISTS bot_metadata (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT,
+                updated_at TEXT
+            )
+        """)
+        return True
+    except Exception as e:
+        logger.error("Error creating issue_tracker/bot_metadata tables: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def upsert_tracked_issue(
+    issue_id: str,
+    title: str,
+    error_signature: Optional[str] = None,
+    severity: str = "medium",
+    status: str = "open",
+    proposed_fix: Optional[str] = None,
+    admin_suggestion: Optional[str] = None,
+    commit_hash: Optional[str] = None,
+    now_ist: Optional[str] = None,
+):
+    """Insert or update an issue in PostgreSQL ``issue_tracker``."""
+    connection = await connect_pg_database()
+    ts = now_ist or _now_ist_str() if "_now_ist_str" in globals() else now_ist
+    fixed_at = ts if status == "fixed" else None
+    try:
+        await connection.execute("""
+            INSERT INTO issue_tracker (
+                issue_id, title, error_signature, severity, status,
+                proposed_fix, admin_suggestion, commit_hash,
+                included_in_digest, created_at, fixed_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, $10, $9)
+            ON CONFLICT (issue_id) DO UPDATE SET
+                title = COALESCE(EXCLUDED.title, issue_tracker.title),
+                error_signature = COALESCE(EXCLUDED.error_signature, issue_tracker.error_signature),
+                severity = COALESCE(EXCLUDED.severity, issue_tracker.severity),
+                status = EXCLUDED.status,
+                proposed_fix = COALESCE(EXCLUDED.proposed_fix, issue_tracker.proposed_fix),
+                admin_suggestion = COALESCE(EXCLUDED.admin_suggestion, issue_tracker.admin_suggestion),
+                commit_hash = COALESCE(EXCLUDED.commit_hash, issue_tracker.commit_hash),
+                fixed_at = COALESCE(EXCLUDED.fixed_at, issue_tracker.fixed_at),
+                updated_at = EXCLUDED.updated_at
+        """, issue_id, title, error_signature, severity, status, proposed_fix, admin_suggestion, commit_hash, ts, fixed_at)
+        return True
+    except Exception as e:
+        logger.warning("Error upserting issue_tracker in Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def fetch_tracked_issue(issue_id: str):
+    """Fetch a single tracked issue from PostgreSQL."""
+    connection = await connect_pg_database()
+    try:
+        row = await connection.fetchrow("SELECT * FROM issue_tracker WHERE issue_id = $1", issue_id)
+        return dict(row) if row else None
+    except Exception as e:
+        logger.warning("Error fetching issue_tracker in Postgres: %s", e)
+        return None
+    finally:
+        await connection.close()
+
+
+async def list_tracked_issues(status: Optional[str] = None, limit: int = 50):
+    """List tracked issues from PostgreSQL."""
+    connection = await connect_pg_database()
+    try:
+        if status and status != "all":
+            rows = await connection.fetch(
+                "SELECT * FROM issue_tracker WHERE status = $1 ORDER BY updated_at DESC LIMIT $2",
+                status,
+                int(limit),
+            )
+        else:
+            rows = await connection.fetch(
+                "SELECT * FROM issue_tracker ORDER BY updated_at DESC LIMIT $1",
+                int(limit),
+            )
+        return [dict(r) for r in rows]
+    except Exception as e:
+        logger.warning("Error listing issue_tracker in Postgres: %s", e)
+        return []
+    finally:
+        await connection.close()
+
+
+async def fetch_undigested_fixed_issues():
+    """Return fixed issues in PostgreSQL not yet included in the 9 PM daily digest."""
+    connection = await connect_pg_database()
+    try:
+        rows = await connection.fetch(
+            "SELECT * FROM issue_tracker WHERE status = 'fixed' AND included_in_digest = FALSE ORDER BY fixed_at ASC"
+        )
+        return [dict(r) for r in rows]
+    except Exception as e:
+        logger.warning("Error fetching undigested fixed issues in Postgres: %s", e)
+        return []
+    finally:
+        await connection.close()
+
+
+async def mark_issues_digested(issue_ids):
+    """Mark tracked issues as included_in_digest = TRUE in PostgreSQL."""
+    if not issue_ids:
+        return True
+    connection = await connect_pg_database()
+    try:
+        await connection.execute(
+            "UPDATE issue_tracker SET included_in_digest = TRUE WHERE issue_id = ANY($1::text[])",
+            list(issue_ids),
+        )
+        return True
+    except Exception as e:
+        logger.warning("Error marking issues digested in Postgres: %s", e)
+        return False
+    finally:
+        await connection.close()
+
+
+async def get_bot_metadata(meta_key: str):
+    """Read a persistent metadata value from PostgreSQL."""
+    connection = await connect_pg_database()
+    try:
+        row = await connection.fetchrow("SELECT meta_value FROM bot_metadata WHERE meta_key = $1", meta_key)
+        return row["meta_value"] if row else None
+    except Exception as e:
+        logger.warning("Error reading bot_metadata in Postgres: %s", e)
+        return None
+    finally:
+        await connection.close()
+
+
+async def set_bot_metadata(meta_key: str, meta_value: str, updated_at: Optional[str] = None):
+    """Persist a metadata key-value pair in PostgreSQL."""
+    connection = await connect_pg_database()
+    try:
+        await connection.execute("""
+            INSERT INTO bot_metadata (meta_key, meta_value, updated_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (meta_key) DO UPDATE SET
+                meta_value = EXCLUDED.meta_value,
+                updated_at = EXCLUDED.updated_at
+        """, meta_key, str(meta_value), updated_at)
+        return True
+    except Exception as e:
+        logger.warning("Error writing bot_metadata in Postgres: %s", e)
         return False
     finally:
         await connection.close()

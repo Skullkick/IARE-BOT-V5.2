@@ -51,7 +51,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 mcp = MCPServer("IARE-BOT-MCP-Server")
 
 DEFAULT_SAMVIDHA_URL = "https://samvidha.iare.ac.in/index"
-DEFAULT_ERRORS_LOG = "bot_errors.log"
+DATA_DIR = os.environ.get("DATA_DIR", "").strip() or "."
+DEFAULT_ERRORS_LOG = os.path.join(DATA_DIR, "bot_errors.log")
 
 
 async def _send_telegram_message(
@@ -671,8 +672,8 @@ async def broadcast_announcement(
 
         duration = round(time.perf_counter() - start_time, 2)
 
-        # Notify managers when a full broadcast completes
-        if effective_target == "all":
+        # Notify managers when a full or pattern broadcast completes
+        if effective_target in ("all", "pattern"):
             admin_ids = await managers_handler.fetch_admin_chat_ids() or []
             maintainer_ids = await managers_handler.fetch_maintainer_chat_ids() or []
             all_managers = list(set(admin_ids + maintainer_ids))
@@ -926,6 +927,181 @@ async def get_update_announcement_status() -> Dict[str, Any]:
         "created_at": active["created_at"],
         "seen_count": seen_count,
     }
+
+
+@mcp.tool()
+async def upsert_tracked_issue(
+    title: str,
+    severity: str = "medium",
+    status: str = "open",
+    issue_id: Optional[str] = None,
+    error_signature: Optional[str] = None,
+    proposed_fix: Optional[str] = None,
+    commit_hash: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Create or update a tracked issue in PostgreSQL & SQLite.
+    severity: 'low', 'medium', or 'high'
+    status: 'open', 'awaiting_approval', 'approved', 'fixed', 'manual', or 'ignored'
+    """
+    iid = (issue_id or "").strip() or f"iss_{uuid.uuid4().hex[:8]}"
+    sev = severity.strip().lower() if severity else "medium"
+    st = status.strip().lower() if status else "open"
+    now_ist = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
+    item = await tdatabase.upsert_tracked_issue(
+        iid,
+        title.strip(),
+        error_signature=error_signature,
+        severity=sev,
+        status=st,
+        proposed_fix=proposed_fix,
+        commit_hash=commit_hash,
+    )
+    await pgdatabase.upsert_tracked_issue(
+        iid,
+        title.strip(),
+        error_signature=error_signature,
+        severity=sev,
+        status=st,
+        proposed_fix=proposed_fix,
+        commit_hash=commit_hash,
+        now_ist=now_ist,
+    )
+    return {"success": True, "issue": item}
+
+
+@mcp.tool()
+async def list_tracked_issues(status: str = "all", limit: int = 30) -> List[Dict[str, Any]]:
+    """List tracked issues from PostgreSQL (or SQLite fallback)."""
+    items = await pgdatabase.list_tracked_issues(status=status, limit=limit)
+    if not items:
+        items = await tdatabase.list_tracked_issues(status=status, limit=limit)
+    return items
+
+
+@mcp.tool()
+async def mark_issue_fixed(
+    issue_id: str,
+    commit_hash: Optional[str] = None,
+    fix_summary: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Mark a tracked issue as fixed so the 9 PM IST server digest reports it to admins & maintainers."""
+    existing = await pgdatabase.fetch_tracked_issue(issue_id) or await tdatabase.fetch_tracked_issue(issue_id)
+    title = existing["title"] if existing else issue_id
+    sev = existing.get("severity", "medium") if existing else "medium"
+    now_ist = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
+    item = await tdatabase.upsert_tracked_issue(
+        issue_id,
+        title,
+        severity=sev,
+        status="fixed",
+        proposed_fix=fix_summary,
+        commit_hash=commit_hash,
+    )
+    await pgdatabase.upsert_tracked_issue(
+        issue_id,
+        title,
+        severity=sev,
+        status="fixed",
+        proposed_fix=fix_summary,
+        commit_hash=commit_hash,
+        now_ist=now_ist,
+    )
+    return {"success": True, "issue": item}
+
+
+@mcp.tool()
+async def request_admin_fix_approval(
+    title: str,
+    root_cause: str,
+    proposed_fix: str,
+    severity: str = "high",
+    error_signature: Optional[str] = None,
+    issue_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Record a high-impact issue as 'awaiting_approval' and send an interactive approval
+    prompt (Approve Auto-Fix / Fix Myself / Suggest Fix) to Admins only.
+    """
+    iid = (issue_id or "").strip() or f"iss_{uuid.uuid4().hex[:8]}"
+    now_ist = datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S")
+    await tdatabase.upsert_tracked_issue(
+        iid,
+        title.strip(),
+        error_signature=error_signature,
+        severity=severity,
+        status="awaiting_approval",
+        proposed_fix=proposed_fix.strip(),
+    )
+    await pgdatabase.upsert_tracked_issue(
+        iid,
+        title.strip(),
+        error_signature=error_signature,
+        severity=severity,
+        status="awaiting_approval",
+        proposed_fix=proposed_fix.strip(),
+        now_ist=now_ist,
+    )
+
+    bot_token = (os.environ.get("BOT_TOKEN") or "").strip().strip('"').strip("'")
+    if not bot_token:
+        return {"success": False, "issue_id": iid, "reason": "BOT_TOKEN not configured"}
+
+    admin_ids = list(set(await managers_handler.fetch_admin_chat_ids() or []))
+    reply_markup = {
+        "inline_keyboard": [
+            [
+                {"text": "Approve Auto-Fix", "callback_data": f"manager_approve_fix:{iid}"},
+                {"text": "Fix Myself", "callback_data": f"manager_manual_fix:{iid}"},
+            ],
+            [
+                {"text": "Suggest Fix", "callback_data": f"manager_suggest_fix:{iid}"},
+            ],
+        ]
+    }
+    body_text = (
+        f"Issue ID: {iid} ({severity.upper()})\n"
+        f"Title: {title.strip()}\n\n"
+        f"Root Cause:\n{root_cause.strip()}\n\n"
+        f"Proposed Fix:\n{proposed_fix.strip()}"
+    )
+    telegram_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    sent = 0
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        for aid in admin_ids:
+            try:
+                is_trad = await _is_traditional_ui(aid)
+                msg_html = _format_ui_html("FIX APPROVAL NEEDED", body_text, is_traditional=is_trad)
+                resp = await client.post(
+                    telegram_url,
+                    json={
+                        "chat_id": aid,
+                        "text": msg_html,
+                        "parse_mode": "HTML",
+                        "reply_markup": reply_markup,
+                    },
+                )
+                if resp.status_code == 200:
+                    sent += 1
+            except Exception as exc:
+                logger.warning("Failed sending fix approval to admin %s: %s", aid, exc)
+
+    return {"success": sent > 0, "issue_id": iid, "admins_notified": sent}
+
+
+@mcp.tool()
+async def queue_silent_autofix(reason: str, issue_id: Optional[str] = None) -> Dict[str, Any]:
+    """Queue a silent autonomous fix job for small/medium bugs without notifying admins immediately."""
+    now_mono = time.monotonic()
+    pc_online = (now_mono - _AUTOFIX_STATE["last_poller_seen"]) < 20.0
+    if _AUTOFIX_STATE["pending_job"] is not None or (_AUTOFIX_STATE["poller_running"] and pc_online):
+        return {"status": "already_running", "pc_online": pc_online}
+    _AUTOFIX_STATE["pending_job"] = {
+        "reason": f"{reason.strip()}" + (f" [issue_id={issue_id}]" if issue_id else ""),
+        "requested_by": "triage-monitor",
+        "created_at": datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    return {"status": "queued", "pc_online": pc_online, "issue_id": issue_id}
 
 
 _AUTOFIX_STATE: Dict[str, Any] = {

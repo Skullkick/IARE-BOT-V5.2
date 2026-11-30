@@ -1401,6 +1401,8 @@ Selecting the CIE Option may temporarily slow down other operations due to loadi
     elif callback_query.data == "user_cie":
         chat_id = callback_query.message.chat.id
         no_of_sems = await operations.get_sem_count(bot,chat_id)
+        if no_of_sems is None or no_of_sems <= 0:
+            return
         STUDENT_CIE = f"Choose a semester from the available {no_of_sems} semesters."
         STUDENT_SELECT_SEM =  [
             [InlineKeyboardButton(f"SEM - {index+1}", callback_data=f"selected_sem_cie-{index}")]

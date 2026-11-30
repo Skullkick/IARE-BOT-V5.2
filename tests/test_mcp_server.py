@@ -935,3 +935,65 @@ async def test_autofix_trigger_and_poll_endpoints(monkeypatch):
         job = r_poll2.json()["job"]
         assert job["reason"] == "Test error"
         assert job["requested_by"] == "@admin"
+
+
+@pytest.mark.asyncio
+async def test_issue_tracker_approval_and_daily_digest(monkeypatch):
+    """Verify high-severity approval buttons and 9 PM IST daily digest delivery."""
+    from datetime import datetime
+    from pytz import timezone
+    from METHODS import manager_operations
+
+    await tdatabase.create_issue_tracker_tables()
+    monkeypatch.setenv("BOT_TOKEN", "mock_bot_token_abc")
+    monkeypatch.setattr(managers_handler, "fetch_admin_chat_ids", AsyncMock(return_value=[5001]))
+    monkeypatch.setattr(managers_handler, "fetch_maintainer_chat_ids", AsyncMock(return_value=[5002]))
+    monkeypatch.setattr(pgdatabase, "upsert_tracked_issue", AsyncMock(return_value=True))
+    monkeypatch.setattr(pgdatabase, "fetch_undigested_fixed_issues", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pgdatabase, "mark_issues_digested", AsyncMock(return_value=True))
+    monkeypatch.setattr(pgdatabase, "get_bot_metadata", AsyncMock(return_value=None))
+    monkeypatch.setattr(pgdatabase, "set_bot_metadata", AsyncMock(return_value=True))
+
+    sent_http = []
+
+    async def mock_post(self, url, json=None, **kwargs):
+        sent_http.append(json)
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+
+    # 1. Request approval for high-severity issue
+    res_app = await iare_mcp_server.request_admin_fix_approval(
+        title="Critical auth bypass",
+        root_cause="Missing check",
+        proposed_fix="Add admin check",
+        issue_id="iss_crit1",
+    )
+    assert res_app["success"] is True
+    assert res_app["admins_notified"] == 1
+    assert sent_http[0]["chat_id"] == 5001
+    assert "reply_markup" in sent_http[0]
+
+    # 2. Record a silent/medium fix and run 9 PM IST digest
+    await iare_mcp_server.upsert_tracked_issue(
+        title="Fixed get_sem_count recursion",
+        severity="medium",
+        status="fixed",
+        issue_id="iss_med1",
+        commit_hash="abc1234",
+        proposed_fix="Added _retry=False guard",
+    )
+
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock()
+    dt_9pm = timezone("Asia/Kolkata").localize(datetime(2026, 11, 30, 21, 5, 0))
+    ran = await manager_operations.process_daily_fix_digest(mock_bot, now_dt=dt_9pm)
+    assert ran is True
+    assert mock_bot.send_message.call_count == 2  # admin 5001 + maintainer 5002
+    assert any("[FOR ADMINS & MAINTAINERS ONLY]" in str(c.args[1]) for c in mock_bot.send_message.call_args_list)
+
+    # 3. Running again on the same day should be a no-op
+    ran_again = await manager_operations.process_daily_fix_digest(mock_bot, now_dt=dt_9pm)
+    assert ran_again is False
