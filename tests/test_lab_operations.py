@@ -431,3 +431,45 @@ async def test_lab_record_subject_handles_none_labs(mock_bot, monkeypatch):
     mock_cb.edit_message_text.assert_awaited_once()
 
 
+async def test_fetch_available_labs_submission_date_over_notice(mock_bot, mock_message, monkeypatch, caplog):
+    """Verify fetch_available_labs detects 'Last Submission Date Over' alert, logs INFO, and returns _notice."""
+    await user_settings.create_user_settings_tables()
+    await tdatabase.create_all_tdatabase_tables()
+    await tdatabase.store_user_session(mock_message.chat.id, '{"username": "22951A0501", "cookies": {"JSESSIONID": "abc"}}', "22951A0501")
+
+    html = (
+        "<html><head><title>IARE - Lab Record - Student</title></head>"
+        "<body><div class='content-wrapper'>Lab Record Home Lab Record Alert! "
+        "Last Submission Date Over Contact Dean Academics/HOD</div></body></html>"
+    )
+    monkeypatch.setattr(lab_operations, "async_fetch_page", AsyncMock(return_value=html))
+
+    with caplog.at_level("INFO", logger="METHODS.lab_operations"):
+        res = await lab_operations.fetch_available_labs(mock_bot, mock_message)
+
+    assert res == {"_notice": "Last Submission Date Over. Contact Dean Academics / HOD."}
+    assert not any(r.levelname == "ERROR" for r in caplog.records)
+    assert any("Lab submission deadline over" in r.message for r in caplog.records)
+
+
+async def test_lab_record_subject_surfaces_notice(mock_bot, monkeypatch):
+    """Verify lab_record_subject callback surfaces _notice instead of generic /login error."""
+    from Buttons import buttons
+    await user_settings.create_user_settings_tables()
+
+    mock_cb = MagicMock()
+    mock_cb.data = "lab_record_subject"
+    mock_cb.message = MagicMock()
+    mock_cb.message.chat.id = 889901
+    mock_cb.answer = AsyncMock()
+    mock_cb.edit_message_text = AsyncMock()
+
+    notice_msg = "Last Submission Date Over. Contact Dean Academics / HOD."
+    monkeypatch.setattr(lab_operations, "fetch_available_labs", AsyncMock(return_value={"_notice": notice_msg}))
+
+    await buttons.callback_function(mock_bot, mock_cb)
+    mock_cb.edit_message_text.assert_awaited_once()
+    sent_text = mock_cb.edit_message_text.call_args[0][0]
+    assert "Last Submission Date Over" in sent_text
+
+
