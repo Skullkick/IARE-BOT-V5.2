@@ -117,6 +117,18 @@ async def perform_async_login(username: str, password: str) -> Optional[Dict[str
             logger.error("Async login network error for user %s: %s", username, e)
             return None
 
+def is_password_change_required(html: Optional[str]) -> bool:
+    """Return True when Samvidha serves its forced password-change interstitial page."""
+    if not html:
+        return False
+    low = html.lower()
+    return (
+        "change your password now" in low
+        or "only one step a way from your new password" in low
+        or "only one step away from your new password" in low
+    )
+
+
 async def async_fetch_page(url: str, cookies: dict, chat_id: Optional[int] = None, cache_action: Optional[str] = None) -> Optional[str]:
     """Fetch an authenticated page asynchronously with optional TTL caching.
 
@@ -138,7 +150,12 @@ async def async_fetch_page(url: str, cookies: dict, chat_id: Optional[int] = Non
         try:
             response = await client.get(url, headers=DEFAULT_HEADERS)
             html = response.text
-            if chat_id is not None and cache_action and response.status_code == 200:
+            if (
+                chat_id is not None
+                and cache_action
+                and response.status_code == 200
+                and not is_password_change_required(html)
+            ):
                 _PORTAL_CACHE[(chat_id, cache_action)] = html
             return html
         except Exception as e:

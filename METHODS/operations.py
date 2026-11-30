@@ -20,7 +20,32 @@ from DATABASE import tdatabase,pgdatabase,user_settings,managers_handler
 from Buttons import buttons
 from bs4 import BeautifulSoup 
 import json,uuid,os,pyqrcode,random,re,shlex
-from METHODS.portal_client import perform_async_login, async_fetch_page, async_logout_portal, invalidate_user_cache, get_soup, get_http_client
+from METHODS.portal_client import (
+    perform_async_login,
+    async_fetch_page,
+    async_logout_portal,
+    invalidate_user_cache,
+    get_soup,
+    get_http_client,
+    is_password_change_required,
+)
+
+
+async def handle_password_change_if_required(bot, chat_id: int, html: str) -> bool:
+    """If Samvidha forces a password change, notify the user in their preferred UI and return True."""
+    if not is_password_change_required(html):
+        return False
+    msg = await format_for_user_ui(
+        chat_id,
+        "PASSWORD CHANGE REQUIRED",
+        "Samvidha requires you to change your password on the official portal first.\n"
+        "After updating it on Samvidha, run /login with your new password.",
+    )
+    try:
+        await bot.send_message(chat_id, msg)
+    except Exception:
+        pass
+    return True
 from pytz import timezone
 from datetime import datetime, timedelta
 import io,shutil,logging
@@ -441,6 +466,8 @@ async def attendance(bot,message):
         await bot.send_message(chat_id, "Unable to reach the Samvidha portal. Please try again shortly.")
         await buttons.start_user_buttons(bot, message)
         return
+    if await handle_password_change_if_required(bot, chat_id, attendance_text):
+        return
 
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in attendance_text:
@@ -544,6 +571,8 @@ async def biometric(bot, message):
     if not response_text:
         await bot.send_message(chat_id, "Unable to reach Samvidha portal. Please try again shortly.")
         await buttons.start_user_buttons(bot, message)
+        return
+    if await handle_password_change_if_required(bot, chat_id, response_text):
         return
 
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
@@ -786,6 +815,8 @@ async def bunk(bot,message):
         await bot.send_message(chat_id, "Unable to reach Samvidha portal. Please try again shortly.")
         await buttons.start_user_buttons(bot, message)
         return
+    if await handle_password_change_if_required(bot, chat_id, attendance_text):
+        return
 
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in attendance_text:
@@ -940,6 +971,8 @@ async def pat_attendance(bot,message):
         await bot.send_message(chat_id, "Unable to reach Samvidha portal. Please try again shortly.")
         await buttons.start_user_buttons(bot, message)
         return
+    if await handle_password_change_if_required(bot, chat_id, pat_attendance_response_text):
+        return
 
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in pat_attendance_response_text:
@@ -1029,6 +1062,8 @@ async def gpa(bot,message):
     if not gpa_response_text:
         await bot.send_message(chat_id, "Unable to reach Samvidha portal. Please try again shortly.")
         await buttons.start_user_buttons(bot, message)
+        return
+    if await handle_password_change_if_required(bot, chat_id, gpa_response_text):
         return
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in gpa_response_text:
@@ -1165,6 +1200,8 @@ async def profile_details(bot,message):
     session_data = await tdatabase.load_user_session(chat_id)
     profile_url = "https://samvidha.iare.ac.in/home?action=profile"
     profile_html = await async_fetch_page(profile_url, session_data.get('cookies') if session_data else None)
+    if await handle_password_change_if_required(bot, chat_id, profile_html):
+        return None
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in profile_html:
         if chat_id_in_local_database:
@@ -1250,6 +1287,8 @@ async def payment_details(bot,message):
     session_data = await tdatabase.load_user_session(chat_id)
     profile_url = "https://samvidha.iare.ac.in/home?action=fee_payment"
     payment_html = await async_fetch_page(profile_url, session_data.get('cookies') if session_data else None)
+    if await handle_password_change_if_required(bot, chat_id, payment_html):
+        return None
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in payment_html:
         if chat_id_in_local_database:
@@ -1333,7 +1372,7 @@ async def get_sem_count(bot,chat_id,_retry: bool = True):
         return None
     cie_marks_url = "https://samvidha.iare.ac.in/home?action=cie_marks_ug"
     cie_marks_html = await async_fetch_page(cie_marks_url, session_data.get('cookies', {}))
-    if not cie_marks_html:
+    if not cie_marks_html or await handle_password_change_if_required(bot, chat_id, cie_marks_html):
         return None
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in cie_marks_html:
@@ -1381,6 +1420,8 @@ async def cie_marks(bot,message,sem_no):
     session_data = await tdatabase.load_user_session(chat_id)
     cie_marks_url = "https://samvidha.iare.ac.in/home?action=cie_marks_ug"
     cie_marks_html = await async_fetch_page(cie_marks_url, session_data.get('cookies') if session_data else None)
+    if await handle_password_change_if_required(bot, chat_id, cie_marks_html):
+        return
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in cie_marks_html:
         if chat_id_in_local_database:

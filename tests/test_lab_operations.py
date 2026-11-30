@@ -473,3 +473,20 @@ async def test_lab_record_subject_surfaces_notice(mock_bot, monkeypatch):
     assert "Last Submission Date Over" in sent_text
 
 
+
+
+async def test_password_change_required_handled_globally(mock_bot, mock_message, monkeypatch):
+    """Verify forced password-change interstitial is detected across operations and lab_operations."""
+    from METHODS import operations, portal_client
+    await user_settings.create_user_settings_tables()
+    monkeypatch.setattr(tdatabase, "load_user_session", AsyncMock(return_value={"cookies": {"JSESSIONID": "x"}}))
+
+    pw_html = "<html><body>You are only one step a way from your new password, change your password now.</body></html>"
+    assert portal_client.is_password_change_required(pw_html) is True
+
+    monkeypatch.setattr(lab_operations, "async_fetch_page", AsyncMock(return_value=pw_html))
+    res = await lab_operations.fetch_available_labs(mock_bot, mock_message)
+    assert res is None
+    mock_bot.send_message.assert_awaited()
+    sent_text = mock_bot.send_message.call_args.args[1]
+    assert "PASSWORD CHANGE REQUIRED" in sent_text

@@ -51,6 +51,8 @@ async def fetch_available_labs(bot,message,_retry:bool=True):
     if html_content is None:
         await bot.send_message(chat_id, "Error retrieving the available lab data.")
         return None
+    if await operations.handle_password_change_if_required(bot, chat_id, html_content):
+        return None
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in html_content:
         if chat_id_in_local_database and _retry:
@@ -344,6 +346,8 @@ async def user_lab_data(bot,chat_id,_retry:bool=True):
     html_content = await async_fetch_page(url, session_data.get('cookies') if session_data else None)
     if html_content is None:
         return None
+    if await operations.handle_password_change_if_required(bot, chat_id, html_content):
+        return None
     soup = BeautifulSoup(html_content, 'html.parser')
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in html_content:
@@ -619,18 +623,6 @@ async def upload_lab_record(bot,message,title,subject_code,week_no,bypass_confir
         message_of_pdf_operation = message_sent_when_started
     extracted_user_details = await user_lab_data(bot,chat_id)
     labs_data = await fetch_available_labs(bot,message)
-    if isinstance(labs_data, dict) and "_notice" in labs_data:
-        await labs_handler.remove_pdf_file(bot, chat_id)
-        await tdatabase.delete_indexes_and_title_info(chat_id)
-        await tdatabase.delete_pdf_status_info(chat_id)
-        pdf_compressor.clear_compression_metrics(chat_id)
-        await bot.edit_message_text(
-            chat_id,
-            message_of_pdf_operation.id,
-            f"Samvidha Lab Notice: {labs_data['_notice']}",
-        )
-        await buttons.start_user_buttons(bot, message)
-        return
     if not isinstance(extracted_user_details, dict) or not isinstance(labs_data, dict):
         await labs_handler.remove_pdf_file(bot, chat_id)
         await tdatabase.delete_indexes_and_title_info(chat_id)
