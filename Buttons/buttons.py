@@ -763,6 +763,10 @@ async def callback_function(bot,callback_query):
                 return
         # Fetch the subjects from the portal
         lab_details = await lab_operations.fetch_available_labs(bot,_message)
+        if isinstance(lab_details, dict) and "_notice" in lab_details:
+            await bot.send_message(chat_id, f"Samvidha Lab Notice: {lab_details['_notice']}")
+            await start_user_buttons(bot, _message)
+            return
         if not isinstance(lab_details, dict) or not lab_details:
             await bot.send_message(chat_id, "Unable to fetch available lab subjects right now. Please try /login again.")
             await start_user_buttons(bot, _message)
@@ -1450,6 +1454,15 @@ Selecting the CIE Option may temporarily slow down other operations due to loadi
         chat_id = message_.chat.id
         ui_mode = await user_settings.fetch_ui_bool(chat_id) or (0,)
         lab_details = await lab_operations.fetch_available_labs(bot,message_)
+        if isinstance(lab_details, dict) and "_notice" in lab_details:
+            notice = lab_details["_notice"]
+            notice_text = (
+                f"**Samvidha Lab Notice**\n\n{notice}"
+                if ui_mode[0] == 1
+                else f"```SAMVIDHA LAB NOTICE\n● {notice}```"
+            )
+            await callback_query.edit_message_text(notice_text, reply_markup=BACK_TO_USER_BUTTON)
+            return
         if not isinstance(lab_details, dict) or not lab_details:
             err_text = (
                 "**Unable to load lab subjects**\n\nNo active lab subjects were returned by Samvidha right now (or your session expired — try `/login` if needed)."

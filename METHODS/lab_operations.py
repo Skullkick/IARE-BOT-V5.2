@@ -68,6 +68,19 @@ async def fetch_available_labs(bot,message,_retry:bool=True):
         
         if not select_element:
             page_title = soup.title.get_text(strip=True) if soup.title else "N/A"
+            content_node = (
+                soup.select_one(".content-wrapper, .main-content, main, #main, .card-body")
+                or soup.body
+                or soup
+            )
+            page_snippet = content_node.get_text(" ", strip=True)[:600]
+            if "last submission date over" in page_snippet.lower():
+                logger.info(
+                    "Lab submission deadline over for chat_id %s (title=%r)",
+                    chat_id,
+                    page_title,
+                )
+                return {"_notice": "Last Submission Date Over. Contact Dean Academics / HOD."}
             try:
                 data_dir = os.environ.get("DATA_DIR", "").strip() or "."
                 os.makedirs(data_dir, exist_ok=True)
@@ -76,12 +89,6 @@ async def fetch_available_labs(bot,message,_retry:bool=True):
                     dbg_f.write(html_content)
             except Exception:
                 debug_path = "N/A"
-            content_node = (
-                soup.select_one(".content-wrapper, .main-content, main, #main, .card-body")
-                or soup.body
-                or soup
-            )
-            page_snippet = content_node.get_text(" ", strip=True)[:600]
             logger.error(
                 "Missing ddlsub_code in fetch_available_labs for chat_id %s (title=%r, html=%s, body=%r)",
                 chat_id,
@@ -612,6 +619,18 @@ async def upload_lab_record(bot,message,title,subject_code,week_no,bypass_confir
         message_of_pdf_operation = message_sent_when_started
     extracted_user_details = await user_lab_data(bot,chat_id)
     labs_data = await fetch_available_labs(bot,message)
+    if isinstance(labs_data, dict) and "_notice" in labs_data:
+        await labs_handler.remove_pdf_file(bot, chat_id)
+        await tdatabase.delete_indexes_and_title_info(chat_id)
+        await tdatabase.delete_pdf_status_info(chat_id)
+        pdf_compressor.clear_compression_metrics(chat_id)
+        await bot.edit_message_text(
+            chat_id,
+            message_of_pdf_operation.id,
+            f"Samvidha Lab Notice: {labs_data['_notice']}",
+        )
+        await buttons.start_user_buttons(bot, message)
+        return
     if not isinstance(extracted_user_details, dict) or not isinstance(labs_data, dict):
         await labs_handler.remove_pdf_file(bot, chat_id)
         await tdatabase.delete_indexes_and_title_info(chat_id)
