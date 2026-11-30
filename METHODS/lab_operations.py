@@ -68,11 +68,25 @@ async def fetch_available_labs(bot,message,_retry:bool=True):
         
         if not select_element:
             page_title = soup.title.get_text(strip=True) if soup.title else "N/A"
-            page_snippet = soup.get_text(" ", strip=True)[:200]
+            try:
+                data_dir = os.environ.get("DATA_DIR", "").strip() or "."
+                os.makedirs(data_dir, exist_ok=True)
+                debug_path = os.path.join(data_dir, f"debug_ddlsub_code_{chat_id}.html")
+                with open(debug_path, "w", encoding="utf-8") as dbg_f:
+                    dbg_f.write(html_content)
+            except Exception:
+                debug_path = "N/A"
+            content_node = (
+                soup.select_one(".content-wrapper, .main-content, main, #main, .card-body")
+                or soup.body
+                or soup
+            )
+            page_snippet = content_node.get_text(" ", strip=True)[:600]
             logger.error(
-                "Missing ddlsub_code in fetch_available_labs for chat_id %s (title=%r, snippet=%r)",
+                "Missing ddlsub_code in fetch_available_labs for chat_id %s (title=%r, html=%s, body=%r)",
                 chat_id,
                 page_title,
+                debug_path,
                 page_snippet,
             )
             return None

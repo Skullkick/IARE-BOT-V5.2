@@ -1452,9 +1452,9 @@ Selecting the CIE Option may temporarily slow down other operations due to loadi
         lab_details = await lab_operations.fetch_available_labs(bot,message_)
         if not isinstance(lab_details, dict) or not lab_details:
             err_text = (
-                "**Unable to load lab subjects**\n\nPlease make sure you are logged in (`/login`) and try again."
+                "**Unable to load lab subjects**\n\nNo active lab subjects were returned by Samvidha right now (or your session expired — try `/login` if needed)."
                 if ui_mode[0] == 1
-                else "```UNABLE TO LOAD LAB SUBJECTS\n● Please ensure you are logged in (/login) and try again.```"
+                else "```UNABLE TO LOAD LAB SUBJECTS\n● No active lab subjects were returned by Samvidha right now.\n● If your session expired, try /login and retry.```"
             )
             await callback_query.edit_message_text(err_text, reply_markup=BACK_TO_USER_BUTTON)
             return
