@@ -32,8 +32,8 @@ load_dotenv()
 
 import httpx
 import psutil
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response
+from starlette.datastructures import Headers, QueryParams
+from starlette.responses import JSONResponse, Response
 
 try:
     from mcp.server.mcpserver import MCPServer
@@ -926,10 +926,10 @@ async def get_update_announcement_status() -> Dict[str, Any]:
     }
 
 
-class MCPAuthMiddleware(BaseHTTPMiddleware):
+class MCPAuthMiddleware:
     """
-    HTTP middleware handling healthcheck endpoints and optional password auth
-    for remote MCP clients.
+    Pure ASGI middleware handling healthcheck endpoints and optional password auth
+    for remote MCP clients without buffering SSE streams.
     Supports:
     - Authorization: Bearer <password>
     - X-MCP-Password: <password>
@@ -937,34 +937,50 @@ class MCPAuthMiddleware(BaseHTTPMiddleware):
     - Query parameter: ?password=<password> or ?token=<password>
     """
     def __init__(self, app, password: Optional[str] = None):
-        super().__init__(app)
+        self.app = app
         self.expected_password = password
 
-    async def dispatch(self, request, call_next):
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET")
+        path = scope.get("path", "/")
+
         # Allow preflight CORS
-        if request.method == "OPTIONS":
-            return await call_next(request)
+        if method == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
 
         # Allow health checks without authentication
-        if request.url.path in ("/", "/health", "/healthz", "/ping"):
-            from starlette.responses import JSONResponse
-            return JSONResponse({"status": "healthy", "service": "iare-mcp-server"})
+        if path in ("/", "/health", "/healthz", "/ping"):
+            response = JSONResponse({"status": "healthy", "service": "iare-mcp-server"})
+            await response(scope, receive, send)
+            return
 
         if not self.expected_password:
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
-        auth_header = request.headers.get("authorization", "")
+        headers = Headers(scope=scope)
+        query_params = QueryParams(scope.get("query_string", b""))
+
+        auth_header = headers.get("authorization", "")
         bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else None
-        custom_header = request.headers.get("x-mcp-password") or request.headers.get("x-api-key")
-        query_token = request.query_params.get("password") or request.query_params.get("token")
+        custom_header = headers.get("x-mcp-password") or headers.get("x-api-key")
+        query_token = query_params.get("password") or query_params.get("token")
 
         provided_token = bearer or custom_header or query_token
         if not provided_token or provided_token != self.expected_password:
-            client_ip = request.client.host if request.client else "unknown"
-            logger.warning("Unauthorized MCP request rejected from %s for %s", client_ip, request.url.path)
-            return Response("Unauthorized: Invalid or missing MCP password", status_code=401)
+            client = scope.get("client")
+            client_ip = client[0] if client else "unknown"
+            logger.warning("Unauthorized MCP request rejected from %s for %s", client_ip, path)
+            response = Response("Unauthorized: Invalid or missing MCP password", status_code=401)
+            await response(scope, receive, send)
+            return
 
-        return await call_next(request)
+        await self.app(scope, receive, send)
 
 
 def get_sse_app_with_auth(host: str = "0.0.0.0", password: Optional[str] = None):
