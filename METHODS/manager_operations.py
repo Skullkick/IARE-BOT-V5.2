@@ -1672,6 +1672,59 @@ async def update_announcement_status_command(bot, message):
     await bot.send_message(chat_id, status_msg)
 
 
+async def trigger_autofix(bot, chat_id: int, requested_by: str = "Admin", reason: str = "Manual emergency autofix"):
+    """Queue an emergency autonomous fix run on the local Antigravity listener (Admins only)."""
+    admin_chat_ids = await managers_handler.fetch_admin_chat_ids()
+    if chat_id not in admin_chat_ids:
+        return
+
+    mcp_port = (os.environ.get("MCP_PORT") or os.environ.get("PORT") or "8000").strip()
+    mcp_password = (os.environ.get("MCP_PASSWORD") or "").strip()
+    url = f"http://127.0.0.1:{mcp_port}/autofix/trigger"
+    headers = {"Authorization": f"Bearer {mcp_password}"} if mcp_password else {}
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                url,
+                headers=headers,
+                json={"reason": reason, "requested_by": requested_by},
+            )
+        data = resp.json() if resp.status_code == 200 else {}
+        status = data.get("status")
+        pc_online = bool(data.get("pc_online"))
+        if status == "already_running":
+            body = "An Emergency Auto-Fix run is already queued or running."
+        elif status == "queued" and pc_online:
+            body = (
+                "Emergency Auto-Fix queued!\n"
+                "Your Windows PC Antigravity listener is ONLINE and will start diagnosing & fixing within ~5 seconds."
+            )
+        elif status == "queued":
+            body = (
+                "Emergency Auto-Fix queued, but your Windows PC listener has NOT polled recently.\n"
+                "If your PC is asleep or offline, it will start as soon as it wakes up."
+            )
+        else:
+            body = f"Failed to queue Emergency Auto-Fix (HTTP {resp.status_code})."
+    except Exception as exc:
+        body = f"Failed to reach local MCP autofix endpoint: {exc}"
+
+    msg = await operations.format_for_user_ui(chat_id, "EMERGENCY AUTO-FIX", body)
+    await bot.send_message(chat_id, msg)
+
+
+async def trigger_autofix_command(bot, message):
+    """Handle /autofix [optional note] for Admins."""
+    chat_id = message.chat.id
+    raw_text = (getattr(message, "text", None) or "").strip()
+    parts = raw_text.split(maxsplit=1)
+    reason = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "Manual /autofix command"
+    user = getattr(message, "from_user", None)
+    who = f"@{user.username}" if user and getattr(user, "username", None) else str(chat_id)
+    await trigger_autofix(bot, chat_id, requested_by=who, reason=reason)
+
+
 async def clear_update_announcement_command(bot, message):
     """Handle /update_announce_clear."""
     chat_id = message.chat.id

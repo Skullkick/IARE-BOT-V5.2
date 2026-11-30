@@ -43,7 +43,8 @@ ADMIN_BUTTONS = InlineKeyboardMarkup(
         [InlineKeyboardButton("SYNC DATABASE",callback_data="manager_sync_databases")],
         [InlineKeyboardButton("BANNED USERS",callback_data="manager_banned_user_data")],
         [InlineKeyboardButton("TRACK CGPA",callback_data="manager_track_cgpa")],
-        [InlineKeyboardButton("TRACK CIE",callback_data="manager_track_cie")]
+        [InlineKeyboardButton("TRACK CIE",callback_data="manager_track_cie")],
+        [InlineKeyboardButton("EMERGENCY AUTO-FIX",callback_data="manager_autofix")]
     ]
 )
 
@@ -1731,6 +1732,16 @@ Hope Tracker helped you to track the latest CIE marks
         await callback_query.edit_message_text(
             CIE_STOP_TRACKER_TEXT,
             reply_markup = CIE_STOPPED_TRACKER_BUTTON
+        )
+    elif callback_query.data == "manager_autofix":
+        chat_id = callback_query.message.chat.id
+        user = getattr(callback_query, "from_user", None)
+        who = f"@{user.username}" if user and getattr(user, "username", None) else str(chat_id)
+        await manager_operations.trigger_autofix(
+            bot,
+            chat_id,
+            requested_by=who,
+            reason="Admin Panel EMERGENCY AUTO-FIX button",
         )
     elif callback_query.data == "manager_server_stats":
         chat_id = callback_query.message.chat.id

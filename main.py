@@ -248,6 +248,14 @@ async def _update_announce_clear(bot, message):
     except Exception as e:
         logging.error("Error in 'update_announce_clear' command: %s", e)
 
+@bot.on_message(filters.command(commands=['autofix']))
+async def _autofix(bot, message):
+    """Handle /autofix command to trigger the emergency autonomous fix agent (Admins only)."""
+    try:
+        await manager_operations.trigger_autofix_command(bot, message)
+    except Exception as e:
+        logging.error("Error in 'autofix' command: %s", e)
+
 @bot.on_message(filters.command(commands=['lusers']))
 async def _users_list(bot,message):
     """Handle /lusers command to list logged-in users for this chat."""

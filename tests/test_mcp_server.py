@@ -894,3 +894,44 @@ async def test_draft_announcement_reports_failed_delivery_accurately(monkeypatch
     assert res["preview_sent_count"] == 0
     assert res["preview_failed_count"] == 1
     assert len(res["preview_errors"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_autofix_trigger_and_poll_endpoints(monkeypatch):
+    """Verify /autofix/trigger and /autofix/poll require auth and coordinate jobs cleanly."""
+    iare_mcp_server._AUTOFIX_STATE["pending_job"] = None
+    iare_mcp_server._AUTOFIX_STATE["last_poller_seen"] = 0.0
+    iare_mcp_server._AUTOFIX_STATE["poller_running"] = False
+
+    app = iare_mcp_server.get_sse_app_with_auth(password="secret123")
+    transport = httpx.ASGITransport(app=app)
+    headers = {"Authorization": "Bearer secret123"}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.post("/autofix/trigger", json={"reason": "test"})).status_code == 401
+        assert (await client.get("/autofix/poll")).status_code == 401
+
+        # Poller checks in first -> marks PC online
+        r_poll1 = await client.get("/autofix/poll?running=0", headers=headers)
+        assert r_poll1.status_code == 200
+        assert r_poll1.json()["job"] is None
+
+        # Trigger queues job and reports pc_online=True
+        r_trig = await client.post(
+            "/autofix/trigger",
+            headers=headers,
+            json={"reason": "Test error", "requested_by": "@admin"},
+        )
+        assert r_trig.status_code == 200
+        assert r_trig.json() == {"status": "queued", "pc_online": True}
+
+        # Duplicate trigger before poll returns already_running
+        r_dup = await client.post("/autofix/trigger", headers=headers, json={})
+        assert r_dup.json()["status"] == "already_running"
+
+        # Poller picks up job
+        r_poll2 = await client.get("/autofix/poll?running=0", headers=headers)
+        assert r_poll2.status_code == 200
+        job = r_poll2.json()["job"]
+        assert job["reason"] == "Test error"
+        assert job["requested_by"] == "@admin"

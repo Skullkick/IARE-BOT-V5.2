@@ -17,6 +17,7 @@ Architecture:
 
 import os
 import sys
+import json
 import time
 import uuid
 import html
@@ -33,6 +34,7 @@ load_dotenv()
 import httpx
 import psutil
 from starlette.datastructures import Headers, QueryParams
+from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 try:
@@ -926,6 +928,13 @@ async def get_update_announcement_status() -> Dict[str, Any]:
     }
 
 
+_AUTOFIX_STATE: Dict[str, Any] = {
+    "pending_job": None,
+    "last_poller_seen": 0.0,
+    "poller_running": False,
+}
+
+
 class MCPAuthMiddleware:
     """
     Pure ASGI middleware handling healthcheck endpoints and optional password auth
@@ -959,25 +968,54 @@ class MCPAuthMiddleware:
             await response(scope, receive, send)
             return
 
-        if not self.expected_password:
-            await self.app(scope, receive, send)
-            return
-
         headers = Headers(scope=scope)
         query_params = QueryParams(scope.get("query_string", b""))
 
-        auth_header = headers.get("authorization", "")
-        bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else None
-        custom_header = headers.get("x-mcp-password") or headers.get("x-api-key")
-        query_token = query_params.get("password") or query_params.get("token")
+        if self.expected_password:
+            auth_header = headers.get("authorization", "")
+            bearer = auth_header[7:].strip() if auth_header.startswith("Bearer ") else None
+            custom_header = headers.get("x-mcp-password") or headers.get("x-api-key")
+            query_token = query_params.get("password") or query_params.get("token")
 
-        provided_token = bearer or custom_header or query_token
-        if not provided_token or provided_token != self.expected_password:
-            client = scope.get("client")
-            client_ip = client[0] if client else "unknown"
-            logger.warning("Unauthorized MCP request rejected from %s for %s", client_ip, path)
-            response = Response("Unauthorized: Invalid or missing MCP password", status_code=401)
-            await response(scope, receive, send)
+            provided_token = bearer or custom_header or query_token
+            if not provided_token or provided_token != self.expected_password:
+                client = scope.get("client")
+                client_ip = client[0] if client else "unknown"
+                logger.warning("Unauthorized MCP request rejected from %s for %s", client_ip, path)
+                response = Response("Unauthorized: Invalid or missing MCP password", status_code=401)
+                await response(scope, receive, send)
+                return
+
+        if path == "/autofix/trigger" and method == "POST":
+            body = await Request(scope, receive).body()
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                payload = {}
+            now_mono = time.monotonic()
+            pc_online = (now_mono - _AUTOFIX_STATE["last_poller_seen"]) < 20.0
+            if _AUTOFIX_STATE["pending_job"] is not None or (_AUTOFIX_STATE["poller_running"] and pc_online):
+                resp = JSONResponse({"status": "already_running", "pc_online": pc_online})
+            else:
+                _AUTOFIX_STATE["pending_job"] = {
+                    "reason": str(payload.get("reason") or "Manual emergency autofix"),
+                    "requested_by": str(payload.get("requested_by") or "Admin"),
+                    "created_at": datetime.now(timezone("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                resp = JSONResponse({"status": "queued", "pc_online": pc_online})
+            await resp(scope, receive, send)
+            return
+
+        if path == "/autofix/poll" and method == "GET":
+            running_flag = query_params.get("running", "0") == "1"
+            _AUTOFIX_STATE["last_poller_seen"] = time.monotonic()
+            _AUTOFIX_STATE["poller_running"] = running_flag
+            job = None
+            if not running_flag and _AUTOFIX_STATE["pending_job"] is not None:
+                job = _AUTOFIX_STATE["pending_job"]
+                _AUTOFIX_STATE["pending_job"] = None
+            resp = JSONResponse({"job": job})
+            await resp(scope, receive, send)
             return
 
         await self.app(scope, receive, send)
