@@ -1063,7 +1063,8 @@ async def request_admin_fix_approval(
         f"Issue ID: {iid} ({severity.upper()})\n"
         f"Title: {title.strip()}\n\n"
         f"Root Cause:\n{root_cause.strip()}\n\n"
-        f"Proposed Fix:\n{proposed_fix.strip()}"
+        f"Proposed Fix:\n{proposed_fix.strip()}\n\n"
+        "Action Required: Any admin needs to approve this fix below (or choose Fix Myself / Suggest Fix)."
     )
     telegram_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     sent = 0
