@@ -76,13 +76,26 @@ async def fetch_available_labs(bot,message,_retry:bool=True):
                 or soup
             )
             page_snippet = content_node.get_text(" ", strip=True)[:600]
-            if "last submission date over" in page_snippet.lower():
+            snippet_lower = page_snippet.lower()
+            if "last submission date over" in snippet_lower:
                 logger.info(
                     "Lab submission deadline over for chat_id %s (title=%r)",
                     chat_id,
                     page_title,
                 )
                 return {"_notice": "Last Submission Date Over. Contact Dean Academics / HOD."}
+            if "fee type" in snippet_lower and ("pay now" in snippet_lower or "track id" in snippet_lower):
+                logger.info(
+                    "Samvidha redirected to pending Fee Payment page in fetch_available_labs for chat_id %s (title=%r)",
+                    chat_id,
+                    page_title,
+                )
+                return {
+                    "_notice": (
+                        "Pending fee payment detected on your Samvidha account. "
+                        "Please clear your pending fees on the Samvidha portal to access Lab Records."
+                    )
+                }
             try:
                 data_dir = os.environ.get("DATA_DIR", "").strip() or "."
                 os.makedirs(data_dir, exist_ok=True)

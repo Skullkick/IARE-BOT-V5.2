@@ -490,3 +490,29 @@ async def test_password_change_required_handled_globally(mock_bot, mock_message,
     mock_bot.send_message.assert_awaited()
     sent_text = mock_bot.send_message.call_args.args[1]
     assert "PASSWORD CHANGE REQUIRED" in sent_text
+
+
+async def test_fetch_available_labs_fee_payment_interstitial_notice(mock_bot, mock_message, monkeypatch, caplog):
+    """Verify fetch_available_labs detects pending Fee Payment page, logs INFO, and returns _notice."""
+    await user_settings.create_user_settings_tables()
+    await tdatabase.create_all_tdatabase_tables()
+    await tdatabase.store_user_session(mock_message.chat.id, '{"username": "25951A66E4", "cookies": {"JSESSIONID": "abc"}}', "25951A66E4")
+
+    fee_html = (
+        "<html><head><title>IARE - Lab Record - Student</title></head>"
+        "<body><div class='content-wrapper'># Fee Type Track Id Payment Date Amount Pay/Print "
+        "1 Tution Fee (25951A66E4) - 2026-27 extra days: 0 101000 Pay Now</div></body></html>"
+    )
+    monkeypatch.setattr(lab_operations, "async_fetch_page", AsyncMock(return_value=fee_html))
+
+    with caplog.at_level("INFO", logger="METHODS.lab_operations"):
+        res = await lab_operations.fetch_available_labs(mock_bot, mock_message)
+
+    assert res == {
+        "_notice": (
+            "Pending fee payment detected on your Samvidha account. "
+            "Please clear your pending fees on the Samvidha portal to access Lab Records."
+        )
+    }
+    assert not any(r.levelname == "ERROR" for r in caplog.records)
+    assert any("pending Fee Payment page" in r.message for r in caplog.records)
