@@ -1179,37 +1179,30 @@ Document not available""")
 
     await buttons.start_certificates_buttons(message)
 
-async def profile_details(bot,message):
+async def profile_details(bot, message, _retried=False):
     """Fetch, parse, and render key profile details in sections."""
     chat_id = message.chat.id
-    session_data = await tdatabase.load_user_session(chat_id)
     ui_mode = await user_settings.fetch_ui_bool(chat_id)
     if ui_mode is None:
         await user_settings.set_user_default_settings(chat_id)
         ui_mode = (0,)
-    # chat_id_in_pgdatabase = await pgdatabase.check_chat_id_in_pgb(chat_id) Use this if you want to check in cloud database
+    session_data = await _ensure_session_data(bot, message, chat_id, ui_mode)
     if not session_data:
-        auto_login_by_database_status = await auto_login_by_database(bot,message,chat_id)
-        chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
-        if auto_login_by_database_status is False and chat_id_in_local_database is False:
-            if ui_mode[0] == 0:
-                await bot.send_message(chat_id,text=login_message_updated_ui)
-            elif ui_mode[0] == 1:
-                await bot.send_message(chat_id,text=login_message_traditional_ui)
-            return
-    session_data = await tdatabase.load_user_session(chat_id)
+        return None
     profile_url = "https://samvidha.iare.ac.in/home?action=profile"
-    profile_html = await async_fetch_page(profile_url, session_data.get('cookies') if session_data else None)
+    profile_html = await async_fetch_page(profile_url, session_data.get('cookies'))
+    if not profile_html:
+        return None
     if await handle_password_change_if_required(bot, chat_id, profile_html):
         return None
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in profile_html:
-        if chat_id_in_local_database:
-            await silent_logout_user_if_logged_out(bot,chat_id)
-            await profile_details(bot,message)
+        if chat_id_in_local_database and not _retried:
+            await silent_logout_user_if_logged_out(bot, chat_id)
+            return await profile_details(bot, message, _retried=True)
         else:
-            await logout_user_if_logged_out(bot,chat_id)
-        return
+            await logout_user_if_logged_out(bot, chat_id)
+        return None
     soup = BeautifulSoup(profile_html,'html.parser')
     data = {}
     for dt in soup.find_all('dt'):
