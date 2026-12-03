@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from pyrogram import Client, filters, errors
-from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.errors import FloodWait, MessageNotModified, MessageIdInvalid
 from DATABASE import tdatabase, pgdatabase, user_settings, managers_handler
 from METHODS import labs_handler, operations, manager_operations, lab_operations, pdf_compressor
 from Buttons import buttons, manager_buttons
@@ -445,6 +445,12 @@ async def _callback_function(bot,callback_query):
             await operations.maybe_send_update_announcement(bot, chat.id)
     except MessageNotModified:
         pass
+    except MessageIdInvalid:
+        logging.debug("Ignored MessageIdInvalid in '_callback_function' (stale/deleted message).")
+        try:
+            await callback_query.answer("This menu is no longer active. Please send /start.", show_alert=False)
+        except Exception:
+            pass
     except Exception as e:
         logging.error("Error in '_callback_function': %s", e, exc_info=True)
 

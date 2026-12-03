@@ -193,3 +193,25 @@ async def test_safe_delete_message_handles_forbidden():
     assert await operations.safe_delete_message(msg) is False
     assert await operations.safe_delete_message(None) is False
 
+
+@pytest.mark.asyncio
+async def test_callback_function_handles_message_id_invalid(monkeypatch, caplog):
+    """Verify _callback_function catches MessageIdInvalid without logging ERROR and answers gracefully."""
+    import logging
+    import main
+    from Buttons import buttons
+    from pyrogram.errors import MessageIdInvalid
+
+    mock_bot = AsyncMock()
+    mock_query = MagicMock()
+    mock_query.data = "some_action"
+    mock_query.message.chat.id = 12345
+    mock_query.answer = AsyncMock()
+    monkeypatch.setattr(buttons, "callback_function", AsyncMock(side_effect=MessageIdInvalid()))
+
+    with caplog.at_level(logging.ERROR):
+        await main._callback_function(mock_bot, mock_query)
+
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    mock_query.answer.assert_awaited_once()
+
