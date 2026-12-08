@@ -661,33 +661,27 @@ async def callback_function(bot,callback_query):
         else:
             # proceed with regular attendance
             await operations.attendance(bot, message)
-            await callback_query.answer()
             await operations.safe_delete_message(callback_query.message) # delete the older buttons message
             
     elif callback_query.data == "attendance_in_pat_button":
         _message = callback_query.message
         await operations.attendance(bot,_message)  
-        await callback_query.answer()  
         await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "pat_attendance":
         _message = callback_query.message
         await operations.pat_attendance(bot,_message)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "bunk":
         _message = callback_query.message
         await operations.bunk(bot,_message)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "biometric":
         _message = callback_query.message
         await operations.biometric(bot,_message)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "logout":
         _message = callback_query.message
         await operations.logout(bot,_message)
-        await callback_query.answer()
     elif callback_query.data == "saved_username":
         _message = callback_query.message
         chat_id = _message.chat.id
@@ -707,7 +701,6 @@ async def callback_function(bot,callback_query):
                 reply_markup = SAVED_USERNAME_BUTTONS
             )
         else:
-            await callback_query.answer()
             chat_id = callback_query.message.chat.id
             ui_mode = await user_settings.fetch_ui_bool(chat_id)
             no_saved_text = NO_SAVED_LOGIN_TRADITIONAL_TEXT if (ui_mode and ui_mode[0] == 1) else NO_SAVED_LOGIN_TEXT
@@ -721,7 +714,6 @@ async def callback_function(bot,callback_query):
         if chat_id_in_pgdatabase is False:
             # Lab upload is restricted to saved-credential users
             await bot.send_message(chat_id,"This feature is currently available to Saved Credential users")
-            await callback_query.answer()
             return
         await tdatabase.store_pdf_status(chat_id,"Recieve")
         title_mode = await user_settings.fetch_extract_title_bool(chat_id) or (1,)
@@ -898,13 +890,11 @@ async def callback_function(bot,callback_query):
             reply_markup = USERNAME_SAVED_OPTIONS_BUTTONS
         )
     elif callback_query.data == "remove_saved_cred":
-        await callback_query.answer()
         _message = callback_query.message
         chat_id = _message.chat.id
         # await tdatabase.delete_lab_upload_data(chat_id) # Deletes the saved Subjects and weeks from database
         await pgdatabase.remove_saved_credentials(bot,chat_id)
         await tdatabase.delete_user_credentials(chat_id)
-        await callback_query.answer()
 
     elif callback_query.data == "remove_logout_saved_cred":        
         _message = callback_query.message
@@ -914,7 +904,6 @@ async def callback_function(bot,callback_query):
         await pgdatabase.remove_saved_credentials(bot,chat_id)
         await operations.logout_user_and_remove(bot,_message)
         await tdatabase.delete_user_credentials(chat_id)
-        await callback_query.answer()
 
     elif callback_query.data == "attendance_threshold":
         _message = callback_query.message
@@ -953,7 +942,7 @@ Click on
             reply_markup = ATTENDANCE_THRESHOLD_BUTTONS
         )
     elif callback_query.data == "None":
-        await callback_query.answer()
+        pass
     elif "att_threshold" in callback_query.data:
         _message = callback_query.message
         chat_id = _message.chat.id
@@ -1290,8 +1279,7 @@ BIOMETRIC
         chat_id,attendance_threshold,bio_threshold,ui,title = settings
         ui_pgdatabase = await pgdatabase.sqlite_bool_to_pg_bool(ui)
         title_pgdatabase = await pgdatabase.sqlite_bool_to_pg_bool(title)
-        if await pgdatabase.update_all_the_threshold_values(attendance_threshold,bio_threshold,ui_pgdatabase,title_pgdatabase,chat_id) is True:
-            await callback_query.answer()
+        await pgdatabase.update_all_the_threshold_values(attendance_threshold,bio_threshold,ui_pgdatabase,title_pgdatabase,chat_id)
     elif callback_query.data == "certificates_start":
         await callback_query.edit_message_text(
             CERTIFICATES_TEXT,
@@ -1300,34 +1288,28 @@ BIOMETRIC
     elif callback_query.data == "get_profile_pic":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,True,False,False,False,False,False)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "get_aadhar_pic":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,True,False,False,False,False)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "get_dob_certificate":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,False,True,False,False,False)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
     elif callback_query.data == "get_income_certificate":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,False,False,True,False,False)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
 
     elif callback_query.data == "get_ssc_memo":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,False,False,False,True,False)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
 
     elif callback_query.data == "get_inter_memo":
         _message = callback_query.message
         await operations.get_certificates(bot,_message,False,False,False,False,False,True)
-        await callback_query.answer()
         await operations.safe_delete_message(callback_query.message)
 
     elif callback_query.data == "payment_details":
@@ -1422,7 +1404,6 @@ Selecting the CIE Option may temporarily slow down other operations due to loadi
         _message = callback_query.message
         sem_no = callback_query.data.split("-")[1]
         await operations.cie_marks(bot,_message,int(sem_no))
-        await callback_query.answer()
     elif callback_query.data == "labs_data":
         LABS_DATA_TEXT = "Click \"Clear\" to remove the saved lab subjects and week data."
         LABS_DATA_BUTTON = InlineKeyboardMarkup(
