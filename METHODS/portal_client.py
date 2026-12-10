@@ -66,6 +66,12 @@ def get_soup(html_text: str) -> BeautifulSoup:
     except Exception:
         return BeautifulSoup(html_text, 'html.parser')
 
+def _format_exc(exc: Exception) -> str:
+    """Format an exception with its class name so empty str(exc) is never blank."""
+    msg = str(exc)
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 async def perform_async_login(username: str, password: str) -> Optional[Dict[str, Any]]:
     """Log in to Samvidha using non-blocking httpx and return session payload.
 
@@ -114,7 +120,7 @@ async def perform_async_login(username: str, password: str) -> Optional[Dict[str
                 }
             return None
         except Exception as e:
-            logger.error("Async login network error for user %s: %s", username, e)
+            logger.error("Async login network error for user %s: %s", username, _format_exc(e))
             return None
 
 def is_password_change_required(html: Optional[str]) -> bool:
@@ -159,7 +165,7 @@ async def async_fetch_page(url: str, cookies: dict, chat_id: Optional[int] = Non
                 _PORTAL_CACHE[(chat_id, cache_action)] = html
             return html
         except Exception as e:
-            logger.error("Async fetch failed for url %s: %s", url, e)
+            logger.error("Async fetch failed for url %s: %s", url, _format_exc(e))
             return None
 
 async def async_logout_portal(cookies: dict):
@@ -169,4 +175,4 @@ async def async_logout_portal(cookies: dict):
         async with httpx.AsyncClient(cookies=cookies, timeout=httpx.Timeout(5.0)) as client:
             await client.get(logout_url, headers=DEFAULT_HEADERS)
     except Exception as e:
-        logger.debug("Silent logout request error: %s", e)
+        logger.debug("Silent logout request error: %s", _format_exc(e))

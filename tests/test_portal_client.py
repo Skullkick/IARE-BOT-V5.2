@@ -41,3 +41,59 @@ def test_http_client_lifecycle():
     client2 = portal_client.get_http_client()
     assert client1 is client2
     assert not client1.is_closed
+
+
+@pytest.mark.asyncio
+async def test_async_login_logs_exception_type_on_empty_message(monkeypatch, caplog):
+    """Verify perform_async_login logs exception class name when str(e) is empty."""
+    import httpx
+    import logging
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, *args, **kwargs):
+            raise httpx.ReadTimeout("")
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    with caplog.at_level(logging.ERROR, logger="METHODS.portal_client"):
+        result = await portal_client.perform_async_login("25951A05BE", "secret")
+
+    assert result is None
+    assert "Async login network error for user 25951A05BE: ReadTimeout" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_async_fetch_page_logs_exception_type_on_empty_message(monkeypatch, caplog):
+    """Verify async_fetch_page logs exception class name when str(e) is empty."""
+    import httpx
+    import logging
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, *args, **kwargs):
+            raise httpx.ConnectTimeout("")
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    with caplog.at_level(logging.ERROR, logger="METHODS.portal_client"):
+        result = await portal_client.async_fetch_page("https://samvidha.iare.ac.in/home", cookies={})
+
+    assert result is None
+    assert "Async fetch failed for url https://samvidha.iare.ac.in/home: ConnectTimeout" in caplog.text
