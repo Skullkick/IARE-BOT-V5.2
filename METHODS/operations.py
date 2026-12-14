@@ -1385,7 +1385,7 @@ async def get_sem_count(bot,chat_id,_retry: bool = True):
     except Exception:
         return None
 
-async def cie_marks(bot,message,sem_no):
+async def cie_marks(bot, message, sem_no, _retried=False):
     """Show CIE-1 and CIE-2 marks per subject and totals for a semester.
 
     Args:
@@ -1413,15 +1413,17 @@ async def cie_marks(bot,message,sem_no):
     session_data = await tdatabase.load_user_session(chat_id)
     cie_marks_url = "https://samvidha.iare.ac.in/home?action=cie_marks_ug"
     cie_marks_html = await async_fetch_page(cie_marks_url, session_data.get('cookies') if session_data else None)
+    if not cie_marks_html:
+        return
     if await handle_password_change_if_required(bot, chat_id, cie_marks_html):
         return
     chat_id_in_local_database = await tdatabase.check_chat_id_in_database(chat_id)
     if '<title>Samvidha - Campus Management Portal - IARE</title>' in cie_marks_html:
-        if chat_id_in_local_database:
-            await silent_logout_user_if_logged_out(bot,chat_id)
-            await cie_marks(bot,chat_id,sem_no)
+        if chat_id_in_local_database and not _retried:
+            await silent_logout_user_if_logged_out(bot, chat_id)
+            await cie_marks(bot, message, sem_no, _retried=True)
         else:
-            await logout_user_if_logged_out(bot,chat_id)
+            await logout_user_if_logged_out(bot, chat_id)
         return
     try:
         soup = BeautifulSoup(cie_marks_html, 'html.parser')
