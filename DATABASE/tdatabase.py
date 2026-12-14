@@ -28,15 +28,18 @@ import fnmatch
 from datetime import datetime, timedelta
 from pytz import timezone
 from METHODS.crypto_helper import encrypt_password, decrypt_password
-DATABASE_FILE = "user_sessions.db"
+DATA_DIR = os.environ.get("DATA_DIR", "").strip() or "."
+os.makedirs(DATA_DIR, exist_ok=True)
 
-TOTAL_USERS_DATABASE_FILE = "total_users.db"
+DATABASE_FILE = os.path.join(DATA_DIR, "user_sessions.db")
 
-REPORTS_DATABASE_FILE = "reports.db"
+TOTAL_USERS_DATABASE_FILE = os.path.join(DATA_DIR, "total_users.db")
 
-LAB_UPLOAD_DATABASE_FILE = "labuploads.db"
+REPORTS_DATABASE_FILE = os.path.join(DATA_DIR, "reports.db")
 
-CREDENTIALS_DATABASE = "credentials.db"
+LAB_UPLOAD_DATABASE_FILE = os.path.join(DATA_DIR, "labuploads.db")
+
+CREDENTIALS_DATABASE = os.path.join(DATA_DIR, "credentials.db")
 
 
 async def create_all_tdatabase_tables():

@@ -23,9 +23,11 @@ Notes
 - Index sets accept dictionaries of column indices keyed by semantic names.
 """
 
-import sqlite3,json
+import os, sqlite3, json
 
-SETTINGS_DATABASE = "user_settings.db"
+DATA_DIR = os.environ.get("DATA_DIR", "").strip() or "."
+os.makedirs(DATA_DIR, exist_ok=True)
+SETTINGS_DATABASE = os.path.join(DATA_DIR, "user_settings.db")
 
 
 async def create_user_settings_tables():

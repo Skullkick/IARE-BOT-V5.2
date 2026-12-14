@@ -18,10 +18,12 @@ synchronous SQLite operations internally. Functions generally return booleans,
 lists, or tuples of primitive types; no side effects beyond the DB writes.
 """
 
-import sqlite3,json
+import os, sqlite3, json
 
 
-MANAGERS_DATABASE = "managers.db"
+DATA_DIR = os.environ.get("DATA_DIR", "").strip() or "."
+os.makedirs(DATA_DIR, exist_ok=True)
+MANAGERS_DATABASE = os.path.join(DATA_DIR, "managers.db")
 
 async def create_required_bot_manager_tables():
     """Create all required tables (bot_managers, cgpa_tracker, cie_tracker)."""

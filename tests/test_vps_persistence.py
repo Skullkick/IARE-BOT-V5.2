@@ -179,3 +179,28 @@ async def test_list_users_command_empty_notice(mock_bot, monkeypatch):
     await operations.list_users(mock_bot, chat_id)
 
     mock_bot.send_message.assert_called_once_with(chat_id, "No active users recorded in the past 24 hours.")
+
+
+async def test_sqlite_paths_respect_data_dir(tmp_path, monkeypatch):
+    """Verify DATABASE modules honor DATA_DIR for persistent SQLite storage."""
+    import importlib
+    custom_dir = str(tmp_path / "persistent_data")
+    monkeypatch.setenv("DATA_DIR", custom_dir)
+
+    import DATABASE.tdatabase as td
+    import DATABASE.user_settings as us
+    import DATABASE.managers_handler as mh
+
+    importlib.reload(td)
+    importlib.reload(us)
+    importlib.reload(mh)
+
+    assert td.TOTAL_USERS_DATABASE_FILE == os.path.join(custom_dir, "total_users.db")
+    assert td.DATABASE_FILE == os.path.join(custom_dir, "user_sessions.db")
+    assert us.SETTINGS_DATABASE == os.path.join(custom_dir, "user_settings.db")
+    assert mh.MANAGERS_DATABASE == os.path.join(custom_dir, "managers.db")
+
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    importlib.reload(td)
+    importlib.reload(us)
+    importlib.reload(mh)
