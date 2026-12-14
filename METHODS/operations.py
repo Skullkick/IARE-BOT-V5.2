@@ -1563,8 +1563,11 @@ It seems that attendance records are not updating correctly after submitting.
         await message.reply(no_report_message)
         return
     getuname = await tdatabase.load_username(chat_id)
-
-    username = getuname[2]
+    username = (
+        getuname[2]
+        if getuname and len(getuname) > 2 and getuname[2]
+        else (getattr(message.from_user, "username", None) or str(chat_id))
+    )
 
     user_unique_id = await generate_unique_id()
     indian_time = await get_indian_time()

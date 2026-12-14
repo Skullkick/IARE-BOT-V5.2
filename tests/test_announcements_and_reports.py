@@ -165,3 +165,44 @@ async def test_report_and_reply_respect_ui_preferences(mock_bot, monkeypatch):
     reply_map = {call.kwargs["chat_id"]: call.kwargs["text"] for call in mock_bot.send_message.call_args_list}
     assert reply_map[6001].startswith("```REPORT REPLY")
     assert reply_map[7001].startswith("**REPLY SENT**")
+
+
+@pytest.mark.parametrize(
+    ("tg_username", "expected_username"),
+    [
+        ("student_tg", "student_tg"),
+        (None, "8101"),
+    ],
+)
+async def test_report_falls_back_when_load_username_returns_none(mock_bot, monkeypatch, tg_username, expected_username):
+    """Verify report() does not raise TypeError when tdatabase.load_username returns None."""
+    await tdatabase.create_all_tdatabase_tables()
+    await user_settings.create_user_settings_tables()
+    await managers_handler.create_required_bot_manager_tables()
+    await user_settings.set_user_default_settings(8101)
+    # User exists in credentials DB, but has no active row in sessions table
+    await tdatabase.store_credentials_in_database(8101, "23951A0599", "pw")
+
+    monkeypatch.setattr(operations, "auto_login_by_database", AsyncMock(return_value=False))
+    monkeypatch.setattr(managers_handler, "fetch_admin_chat_ids", AsyncMock(return_value=[9101]))
+    monkeypatch.setattr(managers_handler, "fetch_maintainer_chat_ids", AsyncMock(return_value=[]))
+    pg_store = AsyncMock(return_value=True)
+    monkeypatch.setattr(pgdatabase, "store_reports", pg_store)
+
+    msg = MagicMock()
+    msg.chat.id = 8101
+    msg.from_user.id = 8101
+    msg.from_user.username = tg_username
+    msg.text = "/report Samvidha login failing"
+
+    await operations.report(mock_bot, msg)
+
+    pg_store.assert_awaited_once()
+    assert pg_store.call_args.args[1] == expected_username
+    sent_texts = [
+        (call.kwargs.get("chat_id") if "chat_id" in call.kwargs else call.args[0],
+         call.kwargs.get("text") if "text" in call.kwargs else call.args[1])
+        for call in mock_bot.send_message.call_args_list
+    ]
+    assert any(cid == 9101 and f"@{expected_username}" in txt for cid, txt in sent_texts)
+    assert any(cid == 8101 and "Thank you for your report!" in txt for cid, txt in sent_texts)
