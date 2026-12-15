@@ -1143,6 +1143,12 @@ async def get_certificates(bot,message,profile_pic : bool,aadhar_card : bool,dob
                 await bot.send_message(chat_id,text=login_message_traditional_ui)
             return
     getuname = await tdatabase.load_username(chat_id)
+    if not getuname or len(getuname) < 3 or not getuname[2]:
+        if ui_mode[0] == 0:
+            await bot.send_message(chat_id, text=login_message_updated_ui)
+        elif ui_mode[0] == 1:
+            await bot.send_message(chat_id, text=login_message_traditional_ui)
+        return
     username = getuname[2].upper()
     img_url = f"https://iare-data.s3.ap-south-1.amazonaws.com/uploads/STUDENTS/"
     if profile_pic is True:
