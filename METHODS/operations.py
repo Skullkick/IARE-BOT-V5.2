@@ -938,6 +938,8 @@ async def check_pat_student(bot,message):
     session_data = await tdatabase.load_user_session(chat_id)
     pat_attendance_url = "https://samvidha.iare.ac.in/home?action=Attendance_std"
     pat_html = await async_fetch_page(pat_attendance_url, session_data.get('cookies') if session_data else None)
+    if not pat_html:
+        return False
     data = BeautifulSoup(pat_html, 'html.parser')
     td_tags = re.findall(r'<td\s*[^>]*>.*?</td>', str(data), flags=re.DOTALL)
 
